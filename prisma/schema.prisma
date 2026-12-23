@@ -1,0 +1,475 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  // Non-pooled connection used by Prisma Migrate / introspection (e.g. Neon direct URL).
+  // Locally this can be the same value as DATABASE_URL.
+  directUrl = env("DIRECT_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum Role {
+  ADMIN
+  ORGANIZER
+  VIEWER
+}
+
+enum EventStatus {
+  DRAFT
+  ACTIVE
+  COMPLETED
+  ARCHIVED
+}
+
+enum EventMemberRole {
+  ORGANIZER
+  VIEWER
+}
+
+enum ContributionType {
+  ORGANIZER
+  SPONSORSHIP
+  INSTITUTIONAL
+  DONATION
+  OTHER
+}
+
+enum ExpenseStatus {
+  PENDING
+  UNDER_REVIEW
+  VERIFIED
+  FLAGGED
+  REJECTED
+}
+
+enum VerificationStatus {
+  PENDING
+  PASSED
+  WARNING
+  FLAGGED
+}
+
+enum DuplicateLevel {
+  EXACT_FILE
+  INVOICE
+  PERCEPTUAL
+}
+
+enum LedgerTransactionType {
+  CONTRIBUTION
+  EXPENSE
+  CORRECTION
+  REFUND
+  SETTLEMENT
+  ADJUSTMENT
+}
+
+enum SettlementStatus {
+  PENDING
+  APPROVED
+  PAID
+  REJECTED
+}
+
+enum OcrStatus {
+  PENDING
+  PROCESSED
+  FAILED
+  SKIPPED
+}
+
+enum ReallocationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum DocumentCheckStatus {
+  VERIFIED
+  REJECTED
+  UNVERIFIED
+}
+
+// ---------------------------------------------------------------------------
+// Identity & access
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role     @default(VIEWER)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  sessions               Session[]
+  eventsCreated          Event[]               @relation("EventCreator")
+  memberships            EventMember[]
+  contributions          Contribution[]
+  expenses               Expense[]             @relation("ExpenseSubmitter")
+  reviewedExpenses       Expense[]             @relation("ExpenseReviewer")
+  settlements            Settlement[]          @relation("SettlementOrganizer")
+  settlementsApproved    Settlement[]          @relation("SettlementApprover")
+  settlementsPaid        Settlement[]          @relation("SettlementPayer")
+  receipts               Receipt[]
+  ledgerEntries          LedgerEntry[]
+  auditLogs              AuditLog[]
+  forecasts              BudgetForecast[]
+  reallocationsRequested ReallocationRequest[] @relation("ReallocationRequester")
+  reallocationsDecided   ReallocationRequest[] @relation("ReallocationDecider")
+
+  @@index([role])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ---------------------------------------------------------------------------
+// Events & budgets
+// ---------------------------------------------------------------------------
+
+model Event {
+  id               String      @id @default(cuid())
+  name             String
+  description      String
+  location         String
+  startDate        DateTime
+  endDate          DateTime
+  totalBudgetPaise Int
+  status           EventStatus @default(DRAFT)
+  createdById      String
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  createdBy     User                  @relation("EventCreator", fields: [createdById], references: [id])
+  members       EventMember[]
+  allocations   BudgetAllocation[]
+  contributions Contribution[]
+  expenses      Expense[]
+  ledgerEntries LedgerEntry[]
+  settlements   Settlement[]
+  auditLogs     AuditLog[]
+  forecasts     BudgetForecast[]
+  reallocations ReallocationRequest[]
+
+  @@index([status])
+  @@index([createdById])
+  @@index([startDate])
+}
+
+model EventMember {
+  id        String          @id @default(cuid())
+  eventId   String
+  userId    String
+  role      EventMemberRole @default(ORGANIZER)
+  createdAt DateTime        @default(now())
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, userId])
+  @@index([userId])
+}
+
+model BudgetAllocation {
+  id             String   @id @default(cuid())
+  eventId        String
+  name           String
+  allocatedPaise Int
+  plannedPaise   Int      @default(0)
+  notes          String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  event    Event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  expenses Expense[]
+
+  reallocationsFrom ReallocationRequest[] @relation("ReallocationFrom")
+  reallocationsTo   ReallocationRequest[] @relation("ReallocationTo")
+
+  @@unique([eventId, name])
+  @@index([eventId])
+}
+
+model ReallocationRequest {
+  id             String             @id @default(cuid())
+  eventId        String
+  fromCategoryId String
+  toCategoryId   String
+  amountPaise    Int
+  reason         String
+  status         ReallocationStatus @default(PENDING)
+  requestedById  String
+  decidedById    String?
+  decidedAt      DateTime?
+  decisionNote   String?
+  createdAt      DateTime           @default(now())
+
+  event        Event            @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  fromCategory BudgetAllocation @relation("ReallocationFrom", fields: [fromCategoryId], references: [id])
+  toCategory   BudgetAllocation @relation("ReallocationTo", fields: [toCategoryId], references: [id])
+  requestedBy  User             @relation("ReallocationRequester", fields: [requestedById], references: [id])
+  decidedBy    User?            @relation("ReallocationDecider", fields: [decidedById], references: [id])
+
+  @@index([eventId, status])
+}
+
+// ---------------------------------------------------------------------------
+// Contributions
+// ---------------------------------------------------------------------------
+
+model Contribution {
+  id               String           @id @default(cuid())
+  reference        String           @unique
+  eventId          String
+  contributorName  String
+  contributorEmail String?
+  contributorPhone String?
+  amountPaise      Int
+  type             ContributionType
+  description      String?
+  contributedAt    DateTime
+  recordedById     String
+  createdAt        DateTime         @default(now())
+
+  event      Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  recordedBy User  @relation(fields: [recordedById], references: [id])
+
+  @@index([eventId, contributedAt])
+  @@index([recordedById])
+}
+
+// ---------------------------------------------------------------------------
+// Expenses & receipts
+// ---------------------------------------------------------------------------
+
+model Expense {
+  id              String        @id @default(cuid())
+  reference       String        @unique
+  eventId         String
+  categoryId      String
+  vendorName      String
+  description     String
+  amountPaise     Int
+  taxPaise        Int           @default(0)
+  transactionDate DateTime
+  invoiceNumber   String?
+  status          ExpenseStatus @default(PENDING)
+  submittedById   String
+  submittedAt     DateTime      @default(now())
+  reviewedById    String?
+  reviewedAt      DateTime?
+  reviewNotes     String?
+  correctionOfId  String?
+  isCorrection    Boolean       @default(false)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  event        Event            @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  category     BudgetAllocation @relation(fields: [categoryId], references: [id])
+  submittedBy  User             @relation("ExpenseSubmitter", fields: [submittedById], references: [id])
+  reviewedBy   User?            @relation("ExpenseReviewer", fields: [reviewedById], references: [id])
+  correctionOf Expense?         @relation("ExpenseCorrections", fields: [correctionOfId], references: [id])
+  corrections  Expense[]        @relation("ExpenseCorrections")
+
+  receipts            Receipt[]
+  verificationResults VerificationResult[]
+  duplicateMatches    DuplicateMatch[]     @relation("DuplicateSource")
+  duplicateOf         DuplicateMatch[]     @relation("DuplicateTarget")
+  settlement          Settlement?
+
+  @@index([eventId, status])
+  @@index([categoryId])
+  @@index([submittedById])
+  @@index([invoiceNumber])
+  @@index([transactionDate])
+}
+
+model Receipt {
+  id              String    @id @default(cuid())
+  expenseId       String?
+  storageProvider String    @default("local")
+  storageKey      String
+  fileName        String
+  mimeType        String
+  sizeBytes       Int
+  sha256          String
+  phash           String?
+  ocrText         String?
+  ocrFields       Json?
+  ocrStatus       OcrStatus @default(PENDING)
+  ocrError        String?
+  documentCheckStatus DocumentCheckStatus @default(UNVERIFIED)
+  documentType        String?
+  documentCheck       Json?
+  uploadedById    String
+  createdAt       DateTime  @default(now())
+
+  expense    Expense? @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+  uploadedBy User     @relation(fields: [uploadedById], references: [id])
+
+  @@index([expenseId])
+  @@index([sha256])
+  @@index([phash])
+}
+
+model VerificationRule {
+  id          String   @id @default(cuid())
+  key         String   @unique
+  label       String
+  description String
+  enabled     Boolean  @default(true)
+  weight      Int      @default(10)
+  params      Json     @default("{}")
+  updatedAt   DateTime @updatedAt
+
+  @@index([enabled])
+}
+
+model VerificationResult {
+  id             String             @id @default(cuid())
+  expenseId      String
+  status         VerificationStatus
+  riskScore      Int
+  triggeredRules Json
+  explanation    String
+  engineVersion  String             @default("1.0.0")
+  createdAt      DateTime           @default(now())
+
+  expense Expense @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+
+  @@index([expenseId, createdAt])
+  @@index([status])
+}
+
+model DuplicateMatch {
+  id               String         @id @default(cuid())
+  expenseId        String
+  matchedExpenseId String
+  level            DuplicateLevel
+  reason           String
+  score            Int            @default(100)
+  createdAt        DateTime       @default(now())
+
+  expense        Expense @relation("DuplicateSource", fields: [expenseId], references: [id], onDelete: Cascade)
+  matchedExpense Expense @relation("DuplicateTarget", fields: [matchedExpenseId], references: [id], onDelete: Cascade)
+
+  @@unique([expenseId, matchedExpenseId, level])
+  @@index([matchedExpenseId])
+}
+
+// ---------------------------------------------------------------------------
+// Ledger (append-only)
+// ---------------------------------------------------------------------------
+
+model LedgerEntry {
+  id              String                @id @default(cuid())
+  eventId         String
+  transactionType LedgerTransactionType
+  referenceId     String
+  amountPaise     Int
+  description     String
+  createdById     String
+  correctionOfId  String?
+  metadata        Json?
+  createdAt       DateTime              @default(now())
+
+  event        Event         @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  createdBy    User          @relation(fields: [createdById], references: [id])
+  correctionOf LedgerEntry?  @relation("LedgerCorrections", fields: [correctionOfId], references: [id])
+  corrections  LedgerEntry[] @relation("LedgerCorrections")
+
+  @@index([eventId, createdAt])
+  @@index([referenceId])
+  @@index([transactionType])
+}
+
+// ---------------------------------------------------------------------------
+// Settlements
+// ---------------------------------------------------------------------------
+
+model Settlement {
+  id                  String           @id @default(cuid())
+  reference           String           @unique
+  eventId             String
+  organizerId         String
+  expenseId           String           @unique
+  approvedAmountPaise Int
+  status              SettlementStatus @default(PENDING)
+  requestedAt         DateTime         @default(now())
+  approvedById        String?
+  approvedAt          DateTime?
+  paidById            String?
+  paidAt              DateTime?
+  notes               String?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+
+  event      Event   @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  organizer  User    @relation("SettlementOrganizer", fields: [organizerId], references: [id])
+  expense    Expense @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+  approvedBy User?   @relation("SettlementApprover", fields: [approvedById], references: [id])
+  paidBy     User?   @relation("SettlementPayer", fields: [paidById], references: [id])
+
+  @@index([eventId, status])
+  @@index([organizerId])
+}
+
+// ---------------------------------------------------------------------------
+// Audit trail & forecasting
+// ---------------------------------------------------------------------------
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  actorId     String?
+  eventId     String?
+  action      String
+  entityType  String
+  entityId    String
+  description String
+  metadata    Json?
+  createdAt   DateTime @default(now())
+
+  actor User?  @relation(fields: [actorId], references: [id])
+  event Event? @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, createdAt])
+  @@index([entityType, entityId])
+  @@index([actorId])
+}
+
+model BudgetForecast {
+  id                    String   @id @default(cuid())
+  eventId               String
+  method                String
+  predictedFinalPaise   Int
+  predictedOverrunPaise Int
+  confidence            String
+  inputs                Json
+  categoryForecasts     Json
+  createdById           String?
+  createdAt             DateTime @default(now())
+
+  event     Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  createdBy User? @relation(fields: [createdById], references: [id])
+
+  @@index([eventId, createdAt])
+}

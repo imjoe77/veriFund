@@ -1,0 +1,17 @@
+node_modules/
+.next/
+out/
+build/
+dist/
+coverage/
+.data/
+*.log
+.env
+.env.local
+.env.production
+.vercel
+*.traineddata
+.DS_Store
+next-env.d.ts
+tsconfig.tsbuildinfo
+/tmp/
