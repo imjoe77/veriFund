@@ -148,7 +148,8 @@ export function ExpenseForm({
         body.append("eventId", eventId);
         body.append("file", file);
         const response = await fetch("/api/receipts/upload", { method: "POST", body });
-        const json = (await response.json()) as {
+        const rawBody = await response.text();
+        let json: {
           code?: string;
           error?: string;
           receipt?: ReceiptSummary;
@@ -156,7 +157,14 @@ export function ExpenseForm({
           fields?: OcrFieldPayload | null;
           ocrError?: string | null;
           warning?: string | null;
-        };
+        } = {};
+        try {
+          if (rawBody) json = JSON.parse(rawBody);
+        } catch {
+          // Platform-level errors (for example a Vercel 504 timeout page) are
+          // not JSON; fall back to a status-based message below.
+          json = {};
+        }
         if (response.status === 422 && json.code === "NOT_A_RECEIPT") {
           setRejection({
             fileName: file.name,
@@ -166,7 +174,13 @@ export function ExpenseForm({
           continue;
         }
         if (!response.ok || !json.receipt) {
-          setUploadError(json.error ?? "The receipt could not be uploaded.");
+          const fallback =
+            response.status === 504 || response.status === 502
+              ? "The server took too long to read this receipt. Please try again or enter the details manually."
+              : response.status === 413
+                ? "This receipt is too large. Upload an image or PDF under 4 MB."
+                : "The receipt could not be uploaded.";
+          setUploadError(json.error ?? fallback);
           continue;
         }
         setReceipts((previous) => [...previous, json.receipt!]);

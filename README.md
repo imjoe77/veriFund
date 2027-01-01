@@ -267,6 +267,7 @@ CLOUDINARY_API_SECRET=""
 CLOUDINARY_FOLDER="verifund/receipts"
 OCR_ENABLED="true"
 OCR_LANG="eng"
+# OCR_TIMEOUT_MS="20000"    # optional; total budget for worker startup + recognition
 # TESSERACT_CACHE_PATH=""   # optional; defaults to the OS temp directory
 # TESSDATA_PREFIX=""        # optional; folder with uncompressed <lang>.traineddata
 
@@ -288,7 +289,7 @@ Notes:
 
 - `AUTH_SECRET` is reserved for deployment configuration; the current session implementation uses 256-bit random tokens hashed with SHA-256, so sessions do not depend on a signing secret.
 - Set `RECEIPT_STORAGE="cloudinary"` and fill the Cloudinary variables for cloud storage (required on serverless hosts such as Vercel).
-- Set `OCR_ENABLED="false"` to skip Tesseract entirely. Tesseract downloads `<lang>.traineddata` on first use into the OS temp directory (`TESSERACT_CACHE_PATH` overrides this); allow egress, or set `TESSDATA_PREFIX` to a folder containing an uncompressed `eng.traineddata` for offline deployments.
+- Set `OCR_ENABLED="false"` to skip Tesseract entirely. Tesseract downloads `<lang>.traineddata` on first use into the OS temp directory (`TESSERACT_CACHE_PATH` overrides this); allow egress, or set `TESSDATA_PREFIX` to a folder containing an uncompressed `eng.traineddata` for offline deployments. `OCR_TIMEOUT_MS` (default `20000`, clamped 5–55 s) bounds worker startup, language-data download and recognition together; if OCR times out the upload continues with a manual-entry note instead of failing.
 - Receipt uploads are limited to **4 MB** (`MAX_RECEIPT_MB` in `src/lib/constants.ts`) so they stay under Vercel's 4.5 MB request-body limit on the Hobby plan.
 - **Receipt authenticity gate:** add one of `GEMINI_API_KEY` (free at [aistudio.google.com/apikey](https://aistudio.google.com/apikey)), `OPENAI_API_KEY`, or `OPENROUTER_API_KEY` ([openrouter.ai/keys](https://openrouter.ai/keys)). `RECEIPT_AI_PROVIDER="auto"` picks Gemini first, then OpenAI, then OpenRouter, then the offline heuristic check. OpenRouter defaults to the free vision model `google/gemma-4-31b-it:free` (override with `OPENROUTER_MODEL`). Free OpenRouter endpoints share an upstream pool and can return 429/503; when the primary model is a free one, the gate automatically cascades through the other free vision models (`google/gemma-4-26b-a4b-it:free`, `nvidia/nemotron-3.5-super-vl:free`, `particle-ai/particle-1:free`, `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free`, `openrouter/free`) within the same timeout budget before falling back to heuristics. Disable the cascade with `OPENROUTER_FALLBACK="false"` or add models via `OPENROUTER_FALLBACK_MODELS="a,b"`. OpenRouter free vision models accept image uploads (JPG/PNG/WebP) — PDFs fall back to heuristics unless Gemini is configured. Set `RECEIPT_AI_PROVIDER="heuristic"` to stay fully offline or `"none"` to disable the gate. Only the file being checked is sent to the provider; nothing else leaves the app. If the AI call fails the upload falls back to heuristics unless `RECEIPT_AI_FAIL_CLOSED="true"`.
 
@@ -407,7 +408,7 @@ Authorization is enforced server-side via database-backed sessions and event-mem
 1. The expense form requests a short-lived upload for the selected event.
 2. `POST /api/receipts/upload` checks the session, event write permission, size (≤ 4 MB) and file signature (JPEG, PNG, WebP, PDF).
 3. SHA-256 and a 64-bit dHash perceptual hash are computed.
-4. Tesseract OCR runs on images (60-second timeout) and returns suggested fields.
+4. Tesseract OCR runs on images (overall timeout `OCR_TIMEOUT_MS`, default 20 seconds) and returns suggested fields. A timeout or failure is non-fatal: the receipt is still checked and stored, and the form asks for manual entry.
 5. **Receipt authenticity gate:** the file is classified by Gemini/OpenAI vision (or the offline heuristic check when no key is configured). If it is clearly not a receipt, the request returns `422` with `code: "NOT_A_RECEIPT"`, the file is discarded and the attempt is audited. Nothing is stored.
 6. Accepted files are stored locally or in Cloudinary, and a `Receipt` row is created with the document-check verdict (`VERIFIED` or `UNVERIFIED`).
 7. On submit, the integrity engine compares the new receipts against event history.
@@ -537,7 +538,7 @@ git push -u origin main
 | `RECEIPT_STORAGE` | `cloudinary` |
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Cloudinary credentials |
 | `CLOUDINARY_FOLDER` | `verifund/receipts` |
-| `OCR_ENABLED`, `OCR_LANG` | `true`, `eng` |
+| `OCR_ENABLED`, `OCR_LANG` | `true`, `eng` (optional `OCR_TIMEOUT_MS=20000`) |
 | `NEXT_PUBLIC_APP_URL` | `https://<your-app>.vercel.app` |
 
 3. Deploy (or use `npx vercel --prod` with the Vercel CLI). Pushes to `main` auto-deploy afterwards.
@@ -546,7 +547,7 @@ git push -u origin main
 #### Vercel limits and notes
 
 - **Upload size:** Vercel Functions accept request bodies up to 4.5 MB on the Hobby plan, so receipts are capped at **4 MB** (`MAX_RECEIPT_MB` in `src/lib/constants.ts`). Larger uploads get the platform's 413 before reaching the app; the 20 MiB option needs the Pro plan.
-- **OCR:** Tesseract.js runs in the Node.js runtime; the upload route declares `maxDuration = 60` (Hobby allows up to 300 s) and caches `eng.traineddata` in the OS temp directory (`/tmp` on Vercel), downloading it from jsDelivr on cold start. `next.config.ts` traces `tesseract.js` and `tesseract.js-core` into the upload function bundle. If OCR is slow or unavailable, set `OCR_ENABLED="false"` (uploads still work; manual entry and the AI gate cover verification). Set `TESSDATA_PREFIX` to a folder with an uncompressed `eng.traineddata` to avoid the runtime download.
+- **OCR:** Tesseract.js runs in the Node.js runtime; the upload route declares `maxDuration = 60` (Hobby allows up to 300 s) and caches `eng.traineddata` in the OS temp directory (`/tmp` on Vercel), downloading it from jsDelivr on cold start. Because Tesseract loads its worker script by path, `next.config.ts` traces `tesseract.js`, `tesseract.js-core` and the worker's runtime dependencies (`node-fetch`, `wasm-feature-detect`, `bmp-js`, etc.) into the upload function bundle. OCR is bounded by `OCR_TIMEOUT_MS` (default 20 s) across worker startup and recognition, and failures fall back to manual entry instead of timing out the upload request. If OCR is slow or unavailable, set `OCR_ENABLED="false"` (uploads still work; manual entry and the AI gate cover verification). Set `TESSDATA_PREFIX` to a folder with an uncompressed `eng.traineddata` to avoid the runtime download.
 - **Receipt storage:** with `RECEIPT_STORAGE=cloudinary`, files upload to Cloudinary and `/api/receipts/[id]` redirects to the Cloudinary delivery URL (PDFs are stored as `raw`, images as `image`). Local storage (`RECEIPT_STORAGE=local`) is only for local or self-hosted runs.
 - **OpenRouter gate:** behaves the same on Vercel; if every free vision model is unavailable upstream the gate falls back to OCR heuristics.
 - **Cookies:** the session cookie sets `Secure` automatically in production, which works on Vercel's HTTPS domains; `NEXT_PUBLIC_APP_URL` must be your `https://` URL.

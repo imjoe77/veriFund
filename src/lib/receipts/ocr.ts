@@ -216,6 +216,18 @@ type OcrWorker = {
   terminate: () => Promise<unknown>;
 };
 
+const DEFAULT_OCR_TIMEOUT_MS = 20_000;
+const MIN_OCR_TIMEOUT_MS = 5_000;
+const MAX_OCR_TIMEOUT_MS = 55_000;
+
+export function resolveOcrTimeoutMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const parsed = Number(env.OCR_TIMEOUT_MS);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_OCR_TIMEOUT_MS;
+  return Math.min(MAX_OCR_TIMEOUT_MS, Math.max(MIN_OCR_TIMEOUT_MS, Math.round(parsed)));
+}
+
 export async function extractReceiptData(buffer: Buffer, mimeType: string): Promise<OcrOutcome> {
   if (process.env.OCR_ENABLED === "false") {
     return { status: "SKIPPED", error: "OCR is disabled in this environment." };
@@ -231,24 +243,46 @@ export async function extractReceiptData(buffer: Buffer, mimeType: string): Prom
     return { status: "SKIPPED", error: "Unsupported receipt format for OCR." };
   }
 
-  let worker: OcrWorker | null = null;
+  const timeoutMs = resolveOcrTimeoutMs();
+  const state: {
+    worker: OcrWorker | null;
+    workerPromise: Promise<OcrWorker> | null;
+  } = { worker: null, workerPromise: null };
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    const { createWorker } = await import("tesseract.js");
-    const langPath = process.env.TESSDATA_PREFIX?.trim() || undefined;
-    worker = (await createWorker(process.env.OCR_LANG || "eng", undefined, {
-      // Serverless filesystems are read-only except the OS temp directory.
-      cachePath: process.env.TESSERACT_CACHE_PATH?.trim() || os.tmpdir(),
-      // TESSDATA_PREFIX points to a folder containing uncompressed <lang>.traineddata.
-      ...(langPath ? { langPath, gzip: false } : {}),
-    })) as unknown as OcrWorker;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `Receipt scanning timed out after ${Math.round(timeoutMs / 1000)} seconds`,
+            ),
+          ),
+        timeoutMs,
+      );
+    });
 
-    const recognition = await Promise.race([
-      worker.recognize(buffer),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("OCR timed out after 60 seconds.")), 60_000),
-      ),
-    ]);
+    // Bound worker startup, language-data download, initialization and
+    // recognition together. createWorker() can hang without rejecting if the
+    // Tesseract worker fails to load its traineddata, so a per-call timeout on
+    // recognize() alone is not enough to keep the upload route responsive.
+    const scan = (async () => {
+      const { createWorker } = await import("tesseract.js");
+      const langPath = process.env.TESSDATA_PREFIX?.trim() || undefined;
+      const workerPromise = createWorker(process.env.OCR_LANG || "eng", undefined, {
+        // Serverless filesystems are read-only except the OS temp directory.
+        cachePath: process.env.TESSERACT_CACHE_PATH?.trim() || os.tmpdir(),
+        // TESSDATA_PREFIX points to a folder containing uncompressed <lang>.traineddata.
+        ...(langPath ? { langPath, gzip: false } : {}),
+      }) as unknown as Promise<OcrWorker>;
+      state.workerPromise = workerPromise;
+      const worker = await workerPromise;
+      state.worker = worker;
+      return worker.recognize(buffer);
+    })();
+
+    const recognition = await Promise.race([scan, timeout]);
 
     const text = recognition.data.text?.trim() ?? "";
     if (!text) {
@@ -256,14 +290,28 @@ export async function extractReceiptData(buffer: Buffer, mimeType: string): Prom
     }
     return { status: "PROCESSED", fields: parseReceiptText(text), text };
   } catch (error) {
-    console.error("OCR failed:", (error as Error).message);
+    const message = (error as Error).message;
+    console.error("OCR failed:", message);
+    if (/timed out/i.test(message)) {
+      return {
+        status: "FAILED",
+        error: `${message}. Enter the details manually.`,
+      };
+    }
     return {
       status: "FAILED",
-      error: `Receipt scanning is unavailable right now (${(error as Error).message}). Enter the details manually.`,
+      error: `Receipt scanning is unavailable right now (${message}). Enter the details manually.`,
     };
   } finally {
-    if (worker) {
-      await worker.terminate().catch(() => undefined);
+    if (timer) clearTimeout(timer);
+    if (state.worker) {
+      await state.worker.terminate().catch(() => undefined);
+    } else if (state.workerPromise) {
+      // If worker creation finished after the timeout, terminate it so the
+      // thread does not keep running in the background.
+      void state.workerPromise
+        .then((lateWorker) => lateWorker.terminate())
+        .catch(() => undefined);
     }
   }
 }
