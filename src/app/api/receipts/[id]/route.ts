@@ -17,7 +17,7 @@ export async function GET(
   const { id } = await params;
   const receipt = await db.receipt.findUnique({
     where: { id },
-    include: { expense: { select: { eventId: true, status: true } } },
+    include: { expense: { select: { eventId: true, status: true, submittedById: true } } },
   });
   if (!receipt) return new NextResponse("Receipt not found", { status: 404 });
 
@@ -26,6 +26,15 @@ export async function GET(
     if (!access) return new NextResponse("Forbidden", { status: 403 });
     // Viewers may only inspect receipts that support verified expenditure.
     if (principal.role === "VIEWER" && receipt.expense.status !== "VERIFIED") {
+      return new NextResponse("Forbidden", { status: 403 });
+    }
+    // Organizers may inspect receipts on their own claims in any status, or
+    // receipts supporting verified claims they are allowed to view.
+    if (
+      principal.role === "ORGANIZER" &&
+      receipt.expense.submittedById !== principal.id &&
+      receipt.expense.status !== "VERIFIED"
+    ) {
       return new NextResponse("Forbidden", { status: 403 });
     }
   } else if (receipt.uploadedById !== principal.id && principal.role !== "ADMIN") {

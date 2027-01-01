@@ -125,6 +125,8 @@ model User {
   forecasts              BudgetForecast[]
   reallocationsRequested ReallocationRequest[] @relation("ReallocationRequester")
   reallocationsDecided   ReallocationRequest[] @relation("ReallocationDecider")
+  notificationsTriggered Notification[]        @relation("NotificationActor")
+  notificationsReceived  Notification[]        @relation("NotificationRecipient")
 
   @@index([role])
 }
@@ -169,6 +171,7 @@ model Event {
   auditLogs     AuditLog[]
   forecasts     BudgetForecast[]
   reallocations ReallocationRequest[]
+  notifications Notification[]
 
   @@index([status])
   @@index([createdById])
@@ -454,6 +457,35 @@ model AuditLog {
   @@index([eventId, createdAt])
   @@index([entityType, entityId])
   @@index([actorId])
+}
+
+// ---------------------------------------------------------------------------
+// Notifications (recipient null = administrator broadcast feed; recipient set
+// = direct notification for that user, e.g. an organizer's claim outcome)
+// ---------------------------------------------------------------------------
+
+model Notification {
+  id          String    @id @default(cuid())
+  type        String
+  title       String
+  message     String
+  href        String?
+  eventId     String?
+  actorId     String?
+  recipientId String?
+  entityType  String?
+  entityId    String?
+  readAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  event     Event? @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  actor     User?  @relation("NotificationActor", fields: [actorId], references: [id], onDelete: SetNull)
+  recipient User?  @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@index([createdAt])
+  @@index([readAt])
+  @@index([eventId])
+  @@index([recipientId, readAt])
 }
 
 model BudgetForecast {

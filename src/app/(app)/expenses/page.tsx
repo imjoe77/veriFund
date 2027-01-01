@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { AlertTriangle, Download, FileWarning, Plus, Receipt, ScanSearch, ShieldCheck } from "lucide-react";
 
-import { EventFilter, SearchInput } from "@/components/shared/filters";
+import { SearchInput } from "@/components/shared/filters";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,16 +16,15 @@ import { getAccessibleEvents } from "@/lib/auth/access";
 import { requireUser } from "@/lib/auth/session";
 import { EXPENSE_STATUS_LABELS } from "@/lib/constants";
 import { formatDate } from "@/lib/dates";
-import { db } from "@/lib/db";
 import { formatCompactINR, formatINR } from "@/lib/money";
-import { listExpenses } from "@/lib/services/expenses";
-import { getReviewQueue } from "@/lib/services/expenses";
+import { getReviewQueue, listExpenses } from "@/lib/services/expenses";
 import type { ExpenseStatus } from "@prisma/client";
 import { pluralize } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Expenses" };
 
 const STATUSES = Object.keys(EXPENSE_STATUS_LABELS) as ExpenseStatus[];
+const OPEN_STATUSES = ["PENDING", "UNDER_REVIEW", "FLAGGED"];
 
 export default async function ExpensesPage({
   searchParams,
@@ -34,48 +33,67 @@ export default async function ExpensesPage({
 }) {
   const principal = await requireUser();
   const { eventId, status, search } = await searchParams;
+  const isAdmin = principal.role === "ADMIN";
+  const isOrganizer = principal.role === "ORGANIZER";
+  const isViewer = principal.role === "VIEWER";
   const events = await getAccessibleEvents(principal);
 
-  const validStatus = status && STATUSES.includes(status as ExpenseStatus) ? (status as ExpenseStatus) : undefined;
+  const validStatus =
+    !isViewer && status && STATUSES.includes(status as ExpenseStatus)
+      ? (status as ExpenseStatus)
+      : undefined;
   const [expenses, queue] = await Promise.all([
     listExpenses(principal, { eventId: eventId || undefined, status: validStatus, search: search || undefined }),
-    principal.role === "ADMIN" ? getReviewQueue(principal, eventId || undefined) : Promise.resolve([]),
+    isAdmin ? getReviewQueue(principal, eventId || undefined) : Promise.resolve([]),
   ]);
 
   const totalValue = expenses.reduce((sum, expense) => sum + expense.amountPaise, 0);
+  const openCount = expenses.filter((expense) => OPEN_STATUSES.includes(expense.status)).length;
+  const verifiedExpenses = expenses.filter((expense) => expense.status === "VERIFIED");
+  const verifiedValue = verifiedExpenses.reduce((sum, expense) => sum + expense.amountPaise, 0);
+  const rejectedExpenses = expenses.filter((expense) => expense.status === "REJECTED");
+  const rejectedValue = rejectedExpenses.reduce((sum, expense) => sum + expense.amountPaise, 0);
   const flagged = expenses.filter((expense) => expense.status === "FLAGGED").length;
-  const pending = expenses.filter((expense) => ["PENDING", "UNDER_REVIEW", "FLAGGED"].includes(expense.status)).length;
   const duplicates = expenses.reduce((sum, expense) => sum + expense._count.duplicateMatches, 0);
+  const receiptCount = expenses.reduce((sum, expense) => sum + expense.receipts.length, 0);
+  const coveredEvents = new Set(expenses.map((expense) => expense.event.id)).size;
   const selectedEvent = events.find((event) => event.id === eventId);
 
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="Claims"
-        title="Expenses"
+        eyebrow={isAdmin ? "Claims" : isOrganizer ? "My claims" : "Verified expenditure"}
+        title={isAdmin ? "Expenses" : isOrganizer ? "My expenses" : "Verified expenses"}
         description={
-          principal.role === "VIEWER"
-            ? "Verified expenditure only. Every amount here has passed administrator review and is recognised in the ledger."
-            : "Every submitted claim with its integrity outcome. Approval posts expenditure to the ledger and requests a reimbursement."
+          isAdmin
+            ? "Every submitted claim with its integrity outcome. Approval posts expenditure to the ledger and requests a reimbursement."
+            : isOrganizer
+              ? "Claims you submitted and their review outcomes. Only your own claims are listed; admin review tools are not available here."
+              : "Verified expenditure only. Every amount here has passed administrator review and is recognised in the ledger."
         }
         actions={
           <>
             {eventId ? (
               <Button asChild variant="outline" size="sm">
                 <a href={`/api/export/expenses?eventId=${eventId}`}>
-                  <Download className="h-3.5 w-3.5" /> Export {selectedEvent ? "this event" : "CSV"}
+                  <Download className="h-3.5 w-3.5" />{" "}
+                  {isOrganizer ? "Export my claims" : isViewer ? "Export verified" : `Export ${selectedEvent ? "this event" : "CSV"}`}
                 </a>
               </Button>
             ) : null}
-            {principal.role === "ADMIN" ? (
+            {isAdmin ? (
               <Button asChild variant="outline" size="sm">
                 <Link href="/review">
                   <ScanSearch className="h-3.5 w-3.5" /> Review queue
-                  {queue.length > 0 ? <span className="ml-1 rounded-full bg-amber-100 px-1.5 text-[10px] font-semibold text-amber-800">{queue.length}</span> : null}
+                  {queue.length > 0 ? (
+                    <span className="ml-1 rounded-full bg-amber-100 px-1.5 text-[10px] font-semibold text-amber-800">
+                      {queue.length}
+                    </span>
+                  ) : null}
                 </Link>
               </Button>
             ) : null}
-            {principal.role !== "VIEWER" ? (
+            {!isViewer ? (
               <Button asChild variant="emerald" size="sm">
                 <Link href={eventId ? `/expenses/new?eventId=${eventId}` : "/expenses/new"}>
                   <Plus className="h-3.5 w-3.5" /> Submit expense
@@ -86,24 +104,40 @@ export default async function ExpensesPage({
         }
       />
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard label="Claims listed" value={expenses.length} hint={formatCompactINR(totalValue) + " claimed value"} icon={<Receipt className="h-4 w-4" />} accent="indigo" />
-        <StatCard
-          label="Awaiting review"
-          value={principal.role === "VIEWER" ? "—" : pending}
-          hint={principal.role === "VIEWER" ? "Viewers see verified claims only" : `${flagged} flagged by integrity` }
-          icon={<AlertTriangle className="h-4 w-4" />}
-          accent="amber"
-        />
-        <StatCard
-          label="Duplicate signals"
-          value={duplicates}
-          hint="Receipt, invoice or perceptual matches"
-          icon={<FileWarning className="h-4 w-4" />}
-          accent={duplicates > 0 ? "red" : "slate"}
-        />
-        <StatCard label="Review queue" value={principal.role === "ADMIN" ? queue.length : "—"} hint="Across accessible events" icon={<ShieldCheck className="h-4 w-4" />} accent="emerald" />
-      </div>
+      {isAdmin ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <StatCard label="Claims listed" value={expenses.length} hint={formatCompactINR(totalValue) + " claimed value"} icon={<Receipt className="h-4 w-4" />} accent="indigo" />
+          <StatCard
+            label="Awaiting review"
+            value={openCount}
+            hint={`${flagged} flagged by integrity`}
+            icon={<AlertTriangle className="h-4 w-4" />}
+            accent="amber"
+          />
+          <StatCard
+            label="Duplicate signals"
+            value={duplicates}
+            hint="Receipt, invoice or perceptual matches"
+            icon={<FileWarning className="h-4 w-4" />}
+            accent={duplicates > 0 ? "red" : "slate"}
+          />
+          <StatCard label="Review queue" value={queue.length} hint="Across accessible events" icon={<ShieldCheck className="h-4 w-4" />} accent="emerald" />
+        </div>
+      ) : isOrganizer ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <StatCard label="My claims" value={expenses.length} hint={`${formatCompactINR(totalValue)} total claimed`} icon={<Receipt className="h-4 w-4" />} accent="indigo" />
+          <StatCard label="Awaiting review" value={openCount} hint="Your claims still in review" icon={<AlertTriangle className="h-4 w-4" />} accent="amber" />
+          <StatCard label="Approved" value={verifiedExpenses.length} hint={`${formatCompactINR(verifiedValue)} approved value`} icon={<ShieldCheck className="h-4 w-4" />} accent="emerald" />
+          <StatCard label="Rejected" value={rejectedExpenses.length} hint={`${formatINR(rejectedValue)} declined`} icon={<FileWarning className="h-4 w-4" />} accent="slate" />
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <StatCard label="Verified claims" value={expenses.length} hint={formatCompactINR(totalValue) + " verified value"} icon={<Receipt className="h-4 w-4" />} accent="emerald" />
+          <StatCard label="Verified expenditure" value={formatCompactINR(verifiedValue)} hint="Recognised in the ledger" icon={<ShieldCheck className="h-4 w-4" />} accent="indigo" />
+          <StatCard label="Events covered" value={coveredEvents} hint={`${pluralize(events.length, "accessible event")}`} icon={<FileWarning className="h-4 w-4" />} accent="slate" />
+          <StatCard label="Receipts attached" value={receiptCount} hint="Supporting evidence files" icon={<Receipt className="h-4 w-4" />} accent="amber" />
+        </div>
+      )}
 
       <Card>
         <CardContent className="p-4">
@@ -116,14 +150,16 @@ export default async function ExpensesPage({
                 </option>
               ))}
             </Select>
-            <Select name="status" defaultValue={status ?? ""} className="lg:w-48" aria-label="Filter by status">
-              <option value="">All statuses</option>
-              {STATUSES.map((value) => (
-                <option key={value} value={value}>
-                  {EXPENSE_STATUS_LABELS[value]}
-                </option>
-              ))}
-            </Select>
+            {!isViewer ? (
+              <Select name="status" defaultValue={validStatus ?? ""} className="lg:w-48" aria-label="Filter by status">
+                <option value="">All statuses</option>
+                {STATUSES.map((value) => (
+                  <option key={value} value={value}>
+                    {EXPENSE_STATUS_LABELS[value]}
+                  </option>
+                ))}
+              </Select>
+            ) : null}
             <SearchInput defaultValue={search} placeholder="Search reference, vendor, invoice…" />
             <Button type="submit" variant="outline" size="sm">
               Apply filters
@@ -139,11 +175,17 @@ export default async function ExpensesPage({
 
       {expenses.length === 0 ? (
         <EmptyState
-          title="No claims match"
-          description="Adjust the filters or submit a new expense."
+          title={isViewer ? "No verified claims match" : isOrganizer ? "No claims match" : "No claims match"}
+          description={
+            isViewer
+              ? "Verified expenditure will appear here once administrators approve claims."
+              : isOrganizer
+                ? "Adjust the filters or submit a new expense."
+                : "Adjust the filters or submit a new expense."
+          }
           icon={<Receipt className="h-5 w-5" />}
           action={
-            principal.role !== "VIEWER" ? (
+            !isViewer ? (
               <Button asChild>
                 <Link href="/expenses/new">Submit expense</Link>
               </Button>
@@ -154,9 +196,13 @@ export default async function ExpensesPage({
         <Card>
           <CardHeader className="flex-row items-start justify-between space-y-0">
             <div>
-              <CardTitle>Claim register</CardTitle>
+              <CardTitle>{isAdmin ? "Claim register" : isOrganizer ? "My claim register" : "Verified claim register"}</CardTitle>
               <CardDescription>
-                {principal.role === "VIEWER" ? "Approved claims only." : "Risk scores are indicators for review, not proof of fraud."}
+                {isAdmin
+                  ? "Risk scores are indicators for review, not proof of fraud."
+                  : isOrganizer
+                    ? "Only claims you submitted are listed, including pending, approved and rejected outcomes."
+                    : "Verified claims only. Pending, flagged and rejected claims are hidden."}
               </CardDescription>
             </div>
             <Badge variant="outline">{pluralize(expenses.length, "row")}</Badge>
@@ -170,7 +216,7 @@ export default async function ExpensesPage({
                   <TableHead>Date</TableHead>
                   <TableHead className="text-right">Amount</TableHead>
                   <TableHead>Status</TableHead>
-                  <TableHead>Integrity</TableHead>
+                  {isAdmin ? <TableHead>Integrity</TableHead> : null}
                   <TableHead className="text-right">Evidence</TableHead>
                 </TableRow>
               </TableHeader>
@@ -197,24 +243,26 @@ export default async function ExpensesPage({
                       <TableCell>
                         <StatusBadge status={expense.status} />
                       </TableCell>
-                      <TableCell>
-                        {verification ? (
-                          <div className="flex items-center gap-2">
-                            <div className="h-1.5 w-14 overflow-hidden rounded-full bg-muted">
-                              <div
-                                className={`h-full rounded-full ${verification.riskScore >= 60 ? "bg-red-500" : verification.riskScore >= 25 ? "bg-amber-500" : "bg-emerald-500"}`}
-                                style={{ width: `${Math.max(6, verification.riskScore)}%` }}
-                              />
+                      {isAdmin ? (
+                        <TableCell>
+                          {verification ? (
+                            <div className="flex items-center gap-2">
+                              <div className="h-1.5 w-14 overflow-hidden rounded-full bg-muted">
+                                <div
+                                  className={`h-full rounded-full ${verification.riskScore >= 60 ? "bg-red-500" : verification.riskScore >= 25 ? "bg-amber-500" : "bg-emerald-500"}`}
+                                  style={{ width: `${Math.max(6, verification.riskScore)}%` }}
+                                />
+                              </div>
+                              <span className="text-[11px] tabular-nums text-muted-foreground">{verification.riskScore}/100</span>
                             </div>
-                            <span className="text-[11px] tabular-nums text-muted-foreground">{verification.riskScore}/100</span>
-                          </div>
-                        ) : (
-                          <span className="text-[11px] text-muted-foreground">Not run</span>
-                        )}
-                        {expense._count.duplicateMatches > 0 ? (
-                          <p className="mt-0.5 text-[10.5px] font-medium text-red-600">{pluralize(expense._count.duplicateMatches, "duplicate signal")}</p>
-                        ) : null}
-                      </TableCell>
+                          ) : (
+                            <span className="text-[11px] text-muted-foreground">Not run</span>
+                          )}
+                          {expense._count.duplicateMatches > 0 ? (
+                            <p className="mt-0.5 text-[10.5px] font-medium text-red-600">{pluralize(expense._count.duplicateMatches, "duplicate signal")}</p>
+                          ) : null}
+                        </TableCell>
+                      ) : null}
                       <TableCell className="text-right text-[11.5px] text-muted-foreground">
                         {pluralize(expense.receipts.length, "receipt")}
                       </TableCell>

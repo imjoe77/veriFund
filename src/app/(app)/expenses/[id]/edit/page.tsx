@@ -22,6 +22,8 @@ export default async function EditExpensePage({ params }: { params: Promise<{ id
 
   const access = await getEventAccess(expense.eventId);
   if (!access) notFound();
+  // Viewers can never edit claims, including their own (viewers cannot submit).
+  if (principal.role === "VIEWER") redirect(`/expenses/${id}`);
   if (expense.status === "VERIFIED" || expense.status === "REJECTED" || expense.isCorrection) {
     redirect(`/expenses/${id}`);
   }

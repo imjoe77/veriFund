@@ -28,7 +28,7 @@ import { requireUser } from "@/lib/auth/session";
 import { formatDate, formatRelative } from "@/lib/dates";
 import { formatCompactINR, formatINR, percentOf } from "@/lib/money";
 import { db } from "@/lib/db";
-import { loadEventFinancials } from "@/lib/finance/snapshot";
+import { loadEventFinancialsFor } from "@/lib/finance/snapshot";
 import { getReviewQueue } from "@/lib/services/expenses";
 import { getSettlementSummary } from "@/lib/services/settlements";
 import { pluralize } from "@/lib/utils";
@@ -70,11 +70,11 @@ export default async function DashboardPage() {
   }
 
   const eventIds = events.map((event) => event.id);
-  const [financials, contributionsAgg, queue, settlementSummary, ledgerEntries, recentLedger, reallocations, forecasts, mySettlements] =
+  const [financials, contributionsAgg, queue, settlementSummary, ledgerEntries, recentLedger, reallocations, forecasts, mySettlements, myPendingClaimCount] =
     await Promise.all([
-      Promise.all(events.map((event) => loadEventFinancials(event.id))),
+      Promise.all(events.map((event) => loadEventFinancialsFor(principal, event.id))),
       db.contribution.aggregate({ where: { eventId: { in: eventIds } }, _sum: { amountPaise: true }, _count: { _all: true } }),
-      getReviewQueue(principal),
+      principal.role === "ADMIN" ? getReviewQueue(principal) : Promise.resolve([]),
       getSettlementSummary(principal),
       db.ledgerEntry.findMany({
         where: { eventId: { in: eventIds } },
@@ -91,25 +91,38 @@ export default async function DashboardPage() {
         take: 7,
         include: { event: { select: { id: true, name: true } }, createdBy: { select: { name: true } } },
       }),
-      db.reallocationRequest.findMany({
-        where: { eventId: { in: eventIds }, status: "PENDING" },
-        include: { event: { select: { id: true, name: true } }, fromCategory: true, toCategory: true },
-        orderBy: { createdAt: "asc" },
-        take: 5,
-      }),
-      db.budgetForecast.findMany({
-        where: { eventId: { in: eventIds } },
-        orderBy: { createdAt: "desc" },
-        distinct: ["eventId"],
-      }),
-      principal.role === "VIEWER"
-        ? Promise.resolve([])
-        : db.settlement.groupBy({
+      principal.role === "ADMIN"
+        ? db.reallocationRequest.findMany({
+            where: { eventId: { in: eventIds }, status: "PENDING" },
+            include: { event: { select: { id: true, name: true } }, fromCategory: true, toCategory: true },
+            orderBy: { createdAt: "asc" },
+            take: 5,
+          })
+        : Promise.resolve([]),
+      principal.role === "ADMIN"
+        ? db.budgetForecast.findMany({
+            where: { eventId: { in: eventIds } },
+            orderBy: { createdAt: "desc" },
+            distinct: ["eventId"],
+          })
+        : Promise.resolve([]),
+      principal.role === "ORGANIZER"
+        ? db.settlement.groupBy({
             by: ["status"],
-            where: { organizerId: principal.id },
+            where: { eventId: { in: eventIds }, organizerId: principal.id },
             _sum: { approvedAmountPaise: true },
             _count: { _all: true },
-          }),
+          })
+        : Promise.resolve([]),
+      principal.role === "ORGANIZER"
+        ? db.expense.count({
+            where: {
+              eventId: { in: eventIds },
+              submittedById: principal.id,
+              status: { in: ["PENDING", "UNDER_REVIEW", "FLAGGED"] },
+            },
+          })
+        : Promise.resolve(0),
     ]);
 
   const snapshots = financials.filter((item): item is NonNullable<typeof item> => Boolean(item));
@@ -168,7 +181,7 @@ export default async function DashboardPage() {
   const overAllocated = Array.from(categoryMap.values()).filter(
     (category) => category.allocated > 0 && category.approved + category.pending > category.allocated,
   );
-  const forecastOverruns = principal.role === "VIEWER" ? [] : forecasts.filter((forecast) => forecast.predictedOverrunPaise > 0);
+  const forecastOverruns = principal.role === "ADMIN" ? forecasts.filter((forecast) => forecast.predictedOverrunPaise > 0) : [];
   const flaggedQueue = queue.filter((expense) => expense.status === "FLAGGED");
   const activeEvents = events.filter((event) => event.status === "ACTIVE");
   const myPending = mySettlements.find((row) => row.status === "PENDING")?._sum.approvedAmountPaise ?? 0;
@@ -176,19 +189,25 @@ export default async function DashboardPage() {
   const myPaid = mySettlements.find((row) => row.status === "PAID")?._sum.approvedAmountPaise ?? 0;
 
   const alerts: Array<{ tone: "warning" | "danger" | "info" | "success"; title: string; body: string; href?: string }> = [];
-  if (principal.role !== "VIEWER" && (flagged > 0 || flaggedQueue.length > 0)) {
+  if (principal.role === "ADMIN" && (flagged > 0 || flaggedQueue.length > 0)) {
     alerts.push({
       tone: "danger",
       title: flaggedQueue.length ? `${pluralize(flaggedQueue.length, "claim")} flagged by integrity checks` : "Some claims flagged by integrity checks",
       body: `${formatINR(flagged)} of flagged claims is waiting for a human decision. Flagged does not mean fraudulent — it means review.`,
-      href: principal.role === "ADMIN" ? "/review" : `/review?eventId=${eventIds[0]}`,
+      href: "/review",
     });
   }
   if (settlementSummary.pending.count > 0 && principal.role !== "VIEWER") {
     alerts.push({
       tone: "warning",
-      title: `${pluralize(settlementSummary.pending.count, "reimbursement")} awaiting approval`,
-      body: `${formatINR(settlementSummary.pending.amountPaise)} of approved spend has not been settled yet.`,
+      title:
+        principal.role === "ORGANIZER"
+          ? `${pluralize(settlementSummary.pending.count, "reimbursement")} of yours awaiting approval`
+          : `${pluralize(settlementSummary.pending.count, "reimbursement")} awaiting approval`,
+      body:
+        principal.role === "ORGANIZER"
+          ? `${formatINR(settlementSummary.pending.amountPaise)} of your approved claims has not been settled yet.`
+          : `${formatINR(settlementSummary.pending.amountPaise)} of approved spend has not been settled yet.`,
       href: "/settlements",
     });
   }
@@ -196,8 +215,8 @@ export default async function DashboardPage() {
     alerts.push({
       tone: "warning",
       title: `${overAllocated.length} category(ies) over their allocation`,
-      body: `${overAllocated.slice(0, 3).map((category) => category.name).join(", ")} are above their planned budget once pending claims are included.`,
-      href: `/intelligence?eventId=${eventIds[0]}`,
+      body: `${overAllocated.slice(0, 3).map((category) => category.name).join(", ")} are above their planned budget once ${principal.role === "ORGANIZER" ? "your pending claims are" : "pending claims are"} included.`,
+      href: principal.role === "ADMIN" ? `/intelligence?eventId=${eventIds[0]}` : undefined,
     });
   }
   for (const forecast of forecastOverruns.slice(0, 2)) {
@@ -213,7 +232,12 @@ export default async function DashboardPage() {
     alerts.push({
       tone: "success",
       title: "No financial exceptions right now",
-      body: "The review queue is clear, categories are within allocation and saved forecasts show no overrun.",
+      body:
+        principal.role === "ADMIN"
+          ? "The review queue is clear, categories are within allocation and saved forecasts show no overrun."
+          : principal.role === "ORGANIZER"
+            ? "Your claims, reimbursements and assigned-event budgets have no exceptions right now."
+            : "All displayed amounts are verified and within the event budget.",
     });
   }
 
@@ -287,7 +311,11 @@ export default async function DashboardPage() {
           <StatCard
             label="Pending commitments"
             value={formatCompactINR(pending + flagged)}
-            hint={`${pluralize(queue.length, "claim")} awaiting review · ${formatINR(flagged)} flagged`}
+            hint={
+              principal.role === "ADMIN"
+                ? `${pluralize(queue.length, "claim")} awaiting review · ${formatINR(flagged)} flagged`
+                : `${pluralize(myPendingClaimCount, "claim")} of your claims awaiting review`
+            }
             icon={<AlertTriangle className="h-4 w-4" />}
             accent="amber"
           />
@@ -397,7 +425,10 @@ export default async function DashboardPage() {
               {events.slice(0, 7).map((event) => {
                 const data = snapshots.find((item) => item.event.id === event.id);
                 const eventApproved = data?.snapshot.approvedExpensePaise ?? 0;
-                const eventPending = principal.role === "VIEWER" ? 0 : data?.snapshot.pendingExpensePaise ?? 0;
+                const eventPending =
+                  principal.role === "VIEWER"
+                    ? 0
+                    : (data?.snapshot.pendingExpensePaise ?? 0) + (data?.snapshot.flaggedExpensePaise ?? 0);
                 const percent = percentOf(eventApproved + eventPending, event.totalBudgetPaise) ?? 0;
                 return (
                   <TableRow key={event.id}>
@@ -495,7 +526,13 @@ export default async function DashboardPage() {
           <Card>
             <CardHeader>
               <CardTitle>Attention needed</CardTitle>
-              <CardDescription>Signals generated from the ledger, integrity engine and forecasts.</CardDescription>
+              <CardDescription>
+                {principal.role === "ADMIN"
+                  ? "Signals generated from the ledger, integrity engine and forecasts."
+                  : principal.role === "ORGANIZER"
+                    ? "Signals generated from the ledger, your claims and your reimbursements."
+                    : "Signals generated from the ledger and approved budget."}
+              </CardDescription>
             </CardHeader>
             <CardContent className="space-y-2.5">
               {alerts.map((alert, index) => (

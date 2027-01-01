@@ -50,11 +50,21 @@ export async function GET(
   let csv = "";
   let filename = `${event.name.replace(/[^a-z0-9]+/gi, "-").toLowerCase()}-${type}.csv`;
 
+  const isAdmin = principal.role === "ADMIN";
+  const isOrganizer = principal.role === "ORGANIZER";
+  const isViewer = principal.role === "VIEWER";
+
   if (type === "expenses") {
     const expenses = await db.expense.findMany({
       where: {
         eventId,
-        ...(principal.role === "VIEWER" ? { status: "VERIFIED" as const } : {}),
+        // Viewers export verified expenditure only; organizers export only the
+        // claims they submitted; administrators export every event claim.
+        ...(isViewer
+          ? { status: "VERIFIED" as const }
+          : isOrganizer
+            ? { submittedById: principal.id }
+            : {}),
       },
       include: {
         category: { select: { name: true } },
@@ -63,22 +73,23 @@ export async function GET(
       },
       orderBy: { transactionDate: "asc" },
     });
+    const headers = [
+      "Reference",
+      "Vendor",
+      "Category",
+      "Description",
+      "Amount (INR)",
+      "Tax (INR)",
+      "Transaction date",
+      "Invoice number",
+      "Status",
+      "Correction of",
+      "Submitted by",
+      "Submitted at",
+      ...(isAdmin ? ["Reviewed by"] : []),
+    ];
     csv = toCsv(
-      [
-        "Reference",
-        "Vendor",
-        "Category",
-        "Description",
-        "Amount (INR)",
-        "Tax (INR)",
-        "Transaction date",
-        "Invoice number",
-        "Status",
-        "Correction of",
-        "Submitted by",
-        "Submitted at",
-        "Reviewed by",
-      ],
+      headers,
       expenses.map((expense) => [
         expense.reference,
         expense.vendorName,
@@ -92,7 +103,7 @@ export async function GET(
         expense.isCorrection ? expense.correctionOfId ?? "Yes" : "",
         expense.submittedBy.name,
         formatDate(expense.submittedAt, "dd MMM yyyy HH:mm"),
-        expense.reviewedBy?.name ?? "",
+        ...(isAdmin ? [expense.reviewedBy?.name ?? ""] : []),
       ]),
     );
   }

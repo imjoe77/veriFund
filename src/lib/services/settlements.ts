@@ -3,6 +3,7 @@ import "server-only";
 import type { Prisma, SettlementStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { recordAudit } from "@/lib/audit";
+import { recordNotification } from "@/lib/notifications";
 import { appendLedgerEntry } from "@/lib/services/ledger";
 import { assertEventReview } from "@/lib/auth/access";
 import { getAccessibleEventIds } from "@/lib/auth/access";
@@ -34,13 +35,28 @@ export async function getSettlementsForPrincipal(
   principal: Principal,
   filters: { eventId?: string; status?: SettlementStatus; organizerId?: string } = {},
 ) {
+  // Viewers have no settlement workflow access.
+  if (principal.role === "VIEWER") return [];
   const scope = await getAccessibleEventIds(principal);
   const where: Prisma.SettlementWhereInput = {};
-  if (filters.eventId) where.eventId = filters.eventId;
-  if (scope !== "ALL") where.eventId = { in: scope };
+  if (scope !== "ALL") {
+    if (filters.eventId) {
+      if (!scope.includes(filters.eventId)) return [];
+      where.eventId = filters.eventId;
+    } else {
+      where.eventId = { in: scope };
+    }
+  } else if (filters.eventId) {
+    where.eventId = filters.eventId;
+  }
   if (filters.status) where.status = filters.status;
-  // Organizers only see the reimbursements owed to them.
-  if (filters.organizerId) where.organizerId = filters.organizerId;
+  // Organizers always see only the reimbursements owed to them, regardless of
+  // what the caller passes. Administrators may filter by organizer when needed.
+  if (principal.role === "ORGANIZER") {
+    where.organizerId = principal.id;
+  } else if (filters.organizerId) {
+    where.organizerId = filters.organizerId;
+  }
 
   return db.settlement.findMany({
     where,
@@ -124,15 +140,67 @@ export async function transitionSettlement(
       metadata: { notes: notes ?? null, amountPaise: settlement.approvedAmountPaise },
     });
 
+    if (settlement.organizerId !== principal.id) {
+      const amount = `₹${(settlement.approvedAmountPaise / 100).toLocaleString("en-IN")}`;
+      const reason = notes?.trim();
+      const base = {
+        href: `/settlements?eventId=${settlement.eventId}`,
+        eventId: settlement.eventId,
+        actorId: principal.id,
+        recipientId: settlement.organizerId,
+        entityType: "Settlement",
+        entityId: settlement.id,
+      };
+      if (action === "APPROVE") {
+        await recordNotification(tx, {
+          ...base,
+          type: "SETTLEMENT_APPROVED",
+          title: "Your reimbursement was approved",
+          message: `${settlement.reference} for ${settlement.expense.reference} (${amount}) was approved and is ready for payment.${reason ? ` Note: ${reason}` : ""}`,
+        });
+      } else if (action === "PAY") {
+        await recordNotification(tx, {
+          ...base,
+          type: "SETTLEMENT_PAID",
+          title: "Your reimbursement was paid",
+          message: `${settlement.reference} for ${settlement.expense.reference} (${amount}) has been marked as paid.${reason ? ` Note: ${reason}` : ""}`,
+        });
+      } else {
+        await recordNotification(tx, {
+          ...base,
+          type: "SETTLEMENT_REJECTED",
+          title: "Your reimbursement was rejected",
+          message: `${settlement.reference} for ${settlement.expense.reference} (${amount}) was rejected.${reason ? ` Reason: ${reason}` : ""}`,
+        });
+      }
+    }
+
     return tx.settlement.findUniqueOrThrow({ where: { id: settlementId } });
   });
 }
 
 export async function getSettlementSummary(principal: Principal, eventId?: string) {
+  const summary = {
+    pending: { count: 0, amountPaise: 0 },
+    approved: { count: 0, amountPaise: 0 },
+    paid: { count: 0, amountPaise: 0 },
+    rejected: { count: 0, amountPaise: 0 },
+  };
+  // Viewers have no settlement visibility, even in aggregate.
+  if (principal.role === "VIEWER") return summary;
+
   const scope = await getAccessibleEventIds(principal);
   const where: Prisma.SettlementWhereInput = {};
-  if (eventId) where.eventId = eventId;
-  if (scope !== "ALL") where.eventId = { in: scope };
+  if (scope !== "ALL") {
+    if (eventId) {
+      if (!scope.includes(eventId)) return summary;
+      where.eventId = eventId;
+    } else {
+      where.eventId = { in: scope };
+    }
+  } else if (eventId) {
+    where.eventId = eventId;
+  }
   // Organizers see only reimbursements owed to them, even in aggregate.
   if (principal.role === "ORGANIZER") where.organizerId = principal.id;
 
@@ -143,12 +211,6 @@ export async function getSettlementSummary(principal: Principal, eventId?: strin
     _count: { _all: true },
   });
 
-  const summary = {
-    pending: { count: 0, amountPaise: 0 },
-    approved: { count: 0, amountPaise: 0 },
-    paid: { count: 0, amountPaise: 0 },
-    rejected: { count: 0, amountPaise: 0 },
-  };
   for (const row of grouped) {
     const key = row.status.toLowerCase() as keyof typeof summary;
     summary[key] = {

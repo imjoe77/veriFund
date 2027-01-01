@@ -15,7 +15,7 @@ import { requireUser } from "@/lib/auth/session";
 import { EVENT_STATUS_LABELS } from "@/lib/constants";
 import { formatDate } from "@/lib/dates";
 import { formatCompactINR, formatINR, percentOf } from "@/lib/money";
-import { loadEventFinancials } from "@/lib/finance/snapshot";
+import { loadEventFinancialsFor } from "@/lib/finance/snapshot";
 import { pluralize } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Events" };
@@ -28,7 +28,7 @@ export default async function EventsPage({
   const principal = await requireUser();
   const { q, status } = await searchParams;
   const events = await getAccessibleEvents(principal);
-  const financials = await Promise.all(events.map((event) => loadEventFinancials(event.id)));
+  const financials = await Promise.all(events.map((event) => loadEventFinancialsFor(principal, event.id)));
 
   const query = (q ?? "").trim().toLowerCase();
   const visible = events.filter((event) => {
@@ -41,6 +41,7 @@ export default async function EventsPage({
     );
   });
 
+  const isViewer = principal.role === "VIEWER";
   const totalBudget = financials.reduce((sum, item) => sum + (item?.snapshot.totalBudgetPaise ?? 0), 0);
   const totalApproved = financials.reduce((sum, item) => sum + (item?.snapshot.approvedExpensePaise ?? 0), 0);
 
@@ -80,7 +81,7 @@ export default async function EventsPage({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <p className="text-[12px] font-medium text-muted-foreground">Approved expenditure</p>
+            <p className="text-[12px] font-medium text-muted-foreground">{isViewer ? "Verified expenditure" : "Approved expenditure"}</p>
             <p className="mt-1 text-2xl font-semibold tabular-nums">{formatCompactINR(totalApproved)}</p>
           </CardContent>
         </Card>
@@ -154,7 +155,7 @@ export default async function EventsPage({
                   <div>
                     <div className="flex items-center justify-between text-[11.5px]">
                       <span className="text-muted-foreground">
-                        {formatINR(committed)} committed
+                        {formatINR(committed)} {isViewer ? "verified" : "committed"}
                       </span>
                       <span className="font-medium tabular-nums">{formatINR(event.totalBudgetPaise)}</span>
                     </div>
@@ -164,7 +165,7 @@ export default async function EventsPage({
                       indicatorClassName={utilization > 100 ? "bg-red-500" : utilization > 85 ? "bg-amber-500" : "bg-emerald-500"}
                     />
                     <p className="mt-1 text-[10.5px] text-muted-foreground">
-                      {utilization.toFixed(0)}% committed · {formatINR(Math.max(0, event.totalBudgetPaise - approved))} of approved budget left
+                      {utilization.toFixed(0)}% {isViewer ? "verified" : "committed"} · {formatINR(Math.max(0, event.totalBudgetPaise - approved))} of approved budget left
                     </p>
                   </div>
 

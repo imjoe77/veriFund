@@ -22,6 +22,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
+import { NotificationBell } from "@/components/layout/notification-bell";
 import { Avatar } from "@/components/ui/avatar";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { Button } from "@/components/ui/button";
@@ -59,13 +60,13 @@ const NAV_SECTIONS: Array<{ title: string; items: NavItem[] }> = [
       { label: "Expenses", href: "/expenses", icon: Receipt, roles: ["ADMIN", "ORGANIZER", "VIEWER"] },
       { label: "Integrity review", href: "/review", icon: ScanSearch, roles: ["ADMIN"], exact: true },
       { label: "Ledger", href: "/ledger", icon: FileSpreadsheet, roles: ["ADMIN", "ORGANIZER", "VIEWER"] },
-      { label: "Settlements", href: "/settlements", icon: ArrowLeftRight, roles: ["ADMIN", "ORGANIZER", "VIEWER"] },
+      { label: "Settlements", href: "/settlements", icon: ArrowLeftRight, roles: ["ADMIN", "ORGANIZER"] },
     ],
   },
   {
     title: "Intelligence",
     items: [
-      { label: "Budget intelligence", href: "/intelligence", icon: BarChart3, roles: ["ADMIN", "ORGANIZER"] },
+      { label: "Budget intelligence", href: "/intelligence", icon: BarChart3, roles: ["ADMIN"] },
       { label: "Reports", href: "/reports", icon: Activity, roles: ["ADMIN", "ORGANIZER", "VIEWER"] },
     ],
   },
@@ -248,6 +249,7 @@ export function AppShell({
           </span>
 
           <div className="ml-auto flex items-center gap-2">
+            {user.role !== "VIEWER" ? <NotificationBell role={user.role} /> : null}
             {user.role !== "VIEWER" ? (
               <>
                 <Button asChild size="sm" variant="emerald" className="hidden sm:inline-flex">

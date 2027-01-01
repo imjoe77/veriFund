@@ -32,7 +32,7 @@ import { CONTRIBUTION_TYPE_LABELS, REALLOCATION_STATUS_LABELS } from "@/lib/cons
 import { formatDate, formatRelative } from "@/lib/dates";
 import { db } from "@/lib/db";
 import { settlementTotals } from "@/lib/finance/calc";
-import { loadEventFinancials } from "@/lib/finance/snapshot";
+import { loadEventFinancialsFor } from "@/lib/finance/snapshot";
 import { formatCompactINR, formatINR, percentOf } from "@/lib/money";
 import { getSettlementsForEvent } from "@/lib/services/settlements";
 import { pluralize } from "@/lib/utils";
@@ -43,38 +43,70 @@ export default async function EventOverviewPage({ params }: { params: Promise<{ 
   const { id } = await params;
   const access = await requireEventAccess(id);
   const principal = access.principal;
+  const isAdmin = principal.role === "ADMIN";
+  const isOrganizer = principal.role === "ORGANIZER";
+  const isViewer = principal.role === "VIEWER";
 
-  const financial = await loadEventFinancials(id);
+  const financial = await loadEventFinancialsFor(principal, id);
   if (!financial) notFound();
   const { event, snapshot } = financial;
 
-  const [members, contributionsAgg, recentContributions, recentExpenses, reallocations, forecast, settlements, queueCount] =
-    await Promise.all([
+  const [
+    members,
+    contributionsAgg,
+    recentContributions,
+    recentExpenses,
+    reallocations,
+    forecast,
+    settlements,
+    queueCount,
+    ownOpenClaimCount,
+  ] = await Promise.all([
       db.eventMember.findMany({ where: { eventId: id }, include: { user: { select: { id: true, name: true, email: true, role: true } } }, orderBy: { createdAt: "asc" } }),
       db.contribution.aggregate({ where: { eventId: id }, _sum: { amountPaise: true }, _count: { _all: true } }),
       db.contribution.findMany({ where: { eventId: id }, include: { recordedBy: { select: { name: true } } }, orderBy: { contributedAt: "desc" }, take: 5 }),
       db.expense.findMany({
-        where: { eventId: id, ...(principal.role === "VIEWER" ? { status: "VERIFIED" as const } : {}) },
+        where: {
+          eventId: id,
+          // Viewers see verified expenditure only. Organizers see only their own
+          // claims here (their claim register), never other people's pending,
+          // rejected, flagged or risk data. Administrators see everything.
+          ...(isViewer
+            ? { status: "VERIFIED" as const }
+            : isOrganizer
+              ? { submittedById: principal.id }
+              : {}),
+        },
         include: {
           category: { select: { name: true } },
           submittedBy: { select: { name: true } },
           receipts: { select: { id: true } },
+          // Risk and duplicate signals are rendered only for administrators.
           verificationResults: { orderBy: { createdAt: "desc" }, take: 1, select: { riskScore: true, status: true } },
           _count: { select: { duplicateMatches: true } },
         },
         orderBy: { submittedAt: "desc" },
         take: 8,
       }),
-      db.reallocationRequest.findMany({
-        where: { eventId: id },
-        include: { fromCategory: { select: { name: true } }, toCategory: { select: { name: true } } },
-        orderBy: { createdAt: "desc" },
-        take: 4,
-      }),
-      db.budgetForecast.findFirst({ where: { eventId: id }, orderBy: { createdAt: "desc" } }),
-      getSettlementsForEvent(id, principal.role === "ORGANIZER" ? principal.id : undefined),
+      isAdmin || isOrganizer
+        ? db.reallocationRequest.findMany({
+            where: { eventId: id, ...(isOrganizer ? { requestedById: principal.id } : {}) },
+            include: { fromCategory: { select: { name: true } }, toCategory: { select: { name: true } } },
+            orderBy: { createdAt: "desc" },
+            take: 4,
+          })
+        : Promise.resolve([]),
+      isAdmin ? db.budgetForecast.findFirst({ where: { eventId: id }, orderBy: { createdAt: "desc" } }) : Promise.resolve(null),
+      isViewer
+        ? Promise.resolve([])
+        : getSettlementsForEvent(id, isOrganizer ? principal.id : undefined),
       access.canReview
         ? db.expense.count({ where: { eventId: id, status: { in: ["PENDING", "UNDER_REVIEW", "FLAGGED"] } } })
+        : Promise.resolve(0),
+      isOrganizer
+        ? db.expense.count({
+            where: { eventId: id, submittedById: principal.id, status: { in: ["PENDING", "UNDER_REVIEW", "FLAGGED"] } },
+          })
         : Promise.resolve(0),
     ]);
 
@@ -111,11 +143,13 @@ export default async function EventOverviewPage({ params }: { params: Promise<{ 
                 <Wallet className="h-3.5 w-3.5" /> Budget
               </Link>
             </Button>
-            <Button asChild variant="outline" size="sm">
-              <Link href={`/intelligence?eventId=${id}`}>
-                <BarChart3 className="h-3.5 w-3.5" /> Intelligence
-              </Link>
-            </Button>
+            {isAdmin ? (
+              <Button asChild variant="outline" size="sm">
+                <Link href={`/intelligence?eventId=${id}`}>
+                  <BarChart3 className="h-3.5 w-3.5" /> Intelligence
+                </Link>
+              </Button>
+            ) : null}
             {access.canWrite ? (
               <Button asChild variant="emerald" size="sm">
                 <Link href={`/expenses/new?eventId=${id}`}>
@@ -156,7 +190,7 @@ export default async function EventOverviewPage({ params }: { params: Promise<{ 
           accent="indigo"
         />
         <StatCard
-          label="Approved expenditure"
+          label={isViewer ? "Verified expenditure" : "Approved expenditure"}
           value={formatCompactINR(snapshot.approvedExpensePaise)}
           hint={`${utilization}% of budget`}
           icon={<Receipt className="h-4 w-4" />}
@@ -175,7 +209,7 @@ export default async function EventOverviewPage({ params }: { params: Promise<{ 
           <StatCard
             label="Pending commitments"
             value={formatCompactINR(snapshot.pendingExpensePaise + snapshot.flaggedExpensePaise)}
-            hint={`${pluralize(snapshot.totals.expenseCount, "claim")} · ${formatINR(snapshot.flaggedExpensePaise)} flagged`}
+            hint={`${pluralize(isOrganizer ? ownOpenClaimCount : snapshot.totals.expenseCount, "claim")} · ${formatINR(snapshot.flaggedExpensePaise)} flagged`}
             icon={<AlertTriangle className="h-4 w-4" />}
             accent="amber"
           />
@@ -194,7 +228,13 @@ export default async function EventOverviewPage({ params }: { params: Promise<{ 
           <CardHeader className="flex-row items-start justify-between space-y-0">
             <div>
               <CardTitle>Category budget versus spend</CardTitle>
-              <CardDescription>Approved, pending and remaining allocation for each category.</CardDescription>
+              <CardDescription>
+                {isViewer
+                  ? "Verified spend and remaining allocation for each category."
+                  : isOrganizer
+                    ? "Verified event spend, your own pending claims and remaining allocation for each category."
+                    : "Approved, pending and remaining allocation for each category."}
+              </CardDescription>
             </div>
             <Button asChild variant="ghost" size="sm">
               <Link href={`/events/${id}/budget`}>
@@ -210,7 +250,7 @@ export default async function EventOverviewPage({ params }: { params: Promise<{ 
         <Card>
           <CardHeader>
             <CardTitle>Budget health</CardTitle>
-            <CardDescription>Approved plus committed spend.</CardDescription>
+            <CardDescription>{isViewer ? "Verified spend only." : "Approved plus committed spend."}</CardDescription>
           </CardHeader>
           <CardContent>
             <UtilizationDonut
@@ -315,12 +355,18 @@ export default async function EventOverviewPage({ params }: { params: Promise<{ 
         <Card>
           <CardHeader className="flex-row items-start justify-between space-y-0">
             <div>
-              <CardTitle>Recent claims</CardTitle>
-              <CardDescription>{principal.role === "VIEWER" ? "Verified expenditure only." : "Latest submissions across the event."}</CardDescription>
+              <CardTitle>{isAdmin ? "Recent claims" : isOrganizer ? "Your recent claims" : "Verified expenditure"}</CardTitle>
+              <CardDescription>
+                {isViewer
+                  ? "Verified expenditure only."
+                  : isOrganizer
+                    ? "Claims you submitted on this event."
+                    : "Latest submissions across the event."}
+              </CardDescription>
             </div>
             <Button asChild variant="ghost" size="sm">
               <Link href={`/expenses?eventId=${id}`}>
-                All claims <ArrowRight className="h-3.5 w-3.5" />
+                {isAdmin ? "All claims" : isOrganizer ? "My claims" : "Verified claims"} <ArrowRight className="h-3.5 w-3.5" />
               </Link>
             </Button>
           </CardHeader>
@@ -354,8 +400,12 @@ export default async function EventOverviewPage({ params }: { params: Promise<{ 
                       </TableCell>
                       <TableCell className="text-right text-[11.5px] text-muted-foreground">
                         {pluralize(expense.receipts.length, "receipt")}
-                        {expense._count.duplicateMatches > 0 ? <span className="ml-1 font-medium text-red-600">· {pluralize(expense._count.duplicateMatches, "duplicate flag")}</span> : null}
-                        {expense.verificationResults[0] ? <span className="block">risk {expense.verificationResults[0].riskScore}/100</span> : null}
+                        {isAdmin && expense._count.duplicateMatches > 0 ? (
+                          <span className="ml-1 font-medium text-red-600">· {pluralize(expense._count.duplicateMatches, "duplicate flag")}</span>
+                        ) : null}
+                        {isAdmin && expense.verificationResults[0] ? (
+                          <span className="block">risk {expense.verificationResults[0].riskScore}/100</span>
+                        ) : null}
                       </TableCell>
                     </TableRow>
                   ))}
@@ -411,7 +461,9 @@ export default async function EventOverviewPage({ params }: { params: Promise<{ 
                     <li key={member.id} className="flex items-center justify-between gap-2">
                       <div className="min-w-0">
                         <p className="truncate text-[12.5px] font-medium">{member.user.name}</p>
-                        <p className="truncate text-[11px] text-muted-foreground">{member.user.email}</p>
+                        {isAdmin || member.userId === principal.id ? (
+                          <p className="truncate text-[11px] text-muted-foreground">{member.user.email}</p>
+                        ) : null}
                       </div>
                       <Badge variant={member.role === "ORGANIZER" ? "info" : "muted"}>{member.role.toLowerCase()}</Badge>
                     </li>

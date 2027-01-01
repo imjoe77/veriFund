@@ -3,6 +3,7 @@ import "server-only";
 import type { EventMemberRole, EventStatus, Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { recordAudit } from "@/lib/audit";
+import { recordNotification } from "@/lib/notifications";
 import { requireAdmin, type Principal } from "@/lib/auth/session";
 import { assertEventWrite, assertEventReview, getEventAccess } from "@/lib/auth/access";
 import { MAX_AMOUNT_PAISE } from "@/lib/money";
@@ -333,6 +334,18 @@ export async function requestReallocation(principal: Principal, input: Reallocat
       description: `Reallocation of ₹${(input.amountPaise / 100).toLocaleString("en-IN")} requested from ${from.name}.`,
       metadata: { amountPaise: input.amountPaise },
     });
+
+    const to = categories.find((category) => category.id === input.toCategoryId)!;
+    await recordNotification(tx, {
+      type: "REALLOCATION_REQUESTED",
+      title: "Budget reallocation requested",
+      message: `${principal.name} requested ₹${(input.amountPaise / 100).toLocaleString("en-IN")} moved from ${from.name} to ${to.name}.`,
+      href: `/events/${input.eventId}`,
+      eventId: input.eventId,
+      actorId: principal.id,
+      entityType: "ReallocationRequest",
+      entityId: request.id,
+    });
     return request;
   });
 }
@@ -400,6 +413,25 @@ export async function decideReallocation(
         note: note ?? null,
       },
     });
+
+    if (request.requestedById !== principal.id) {
+      const reason = note?.trim();
+      const amount = `₹${(request.amountPaise / 100).toLocaleString("en-IN")}`;
+      await recordNotification(tx, {
+        type: decision === "APPROVED" ? "REALLOCATION_APPROVED" : "REALLOCATION_REJECTED",
+        title: decision === "APPROVED" ? "Your reallocation was approved" : "Your reallocation was rejected",
+        message:
+          decision === "APPROVED"
+            ? `${amount} was moved from ${from.name} to ${to.name}.${reason ? ` Note: ${reason}` : ""}`
+            : `Your request to move ${amount} from ${from.name} to ${to.name} was rejected.${reason ? ` Reason: ${reason}` : ""}`,
+        href: `/events/${request.eventId}/budget`,
+        eventId: request.eventId,
+        actorId: principal.id,
+        recipientId: request.requestedById,
+        entityType: "ReallocationRequest",
+        entityId: requestId,
+      });
+    }
 
     return updated;
   });

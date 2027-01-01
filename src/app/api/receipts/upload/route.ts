@@ -9,6 +9,7 @@ import { perceptualHash, sha256, sniffMime, storeReceiptFile } from "@/lib/recei
 import { extractReceiptData } from "@/lib/receipts/ocr";
 import { verifyReceiptDocument } from "@/lib/receipts/document-check";
 import { recordAudit } from "@/lib/audit";
+import { recordNotification } from "@/lib/notifications";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -148,6 +149,17 @@ export async function POST(request: NextRequest) {
       documentCheckStatus: documentCheck.status,
       documentType: documentCheck.documentType,
     },
+  });
+
+  await recordNotification(db, {
+    type: "RECEIPT_UPLOADED",
+    title: "Receipt uploaded for review",
+    message: `${principal.name} uploaded "${receipt.fileName}" for ${access.event.name} (${documentCheck.documentLabel} · ${documentCheck.status.toLowerCase()}).`,
+    href: `/api/receipts/${receipt.id}`,
+    eventId,
+    actorId: principal.id,
+    entityType: "Receipt",
+    entityId: receipt.id,
   });
 
   const unverifiedWarning =

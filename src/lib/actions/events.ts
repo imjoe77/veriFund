@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 
-import { requireUser } from "@/lib/auth/session";
+import { requireAdmin, requireUser } from "@/lib/auth/session";
 import { actionFailure, allStrings, optionalStr, str, validationFailure } from "@/lib/actions/helpers";
 import type { ActionResult } from "@/lib/actions/types";
 import { allocationSchema, eventSchema, reallocationSchema } from "@/lib/validation";
@@ -210,7 +210,7 @@ export async function decideReallocationAction(formData: FormData): Promise<Acti
 }
 
 export async function searchUsersAction(query: string) {
-  await requireUser();
+  await requireAdmin();
   return db.user.findMany({
     where: {
       OR: [

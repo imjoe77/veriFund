@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { ArrowLeftRight, Banknote, CheckCircle2, Clock, Download, ShieldCheck, XCircle } from "lucide-react";
+import { redirect } from "next/navigation";
+import { ArrowLeftRight, Banknote, CheckCircle2, Clock, Download, XCircle } from "lucide-react";
 import type { SettlementStatus } from "@prisma/client";
 
 import { SettlementActions } from "@/components/settlements/settlement-actions";
@@ -18,7 +19,7 @@ import { requireUser } from "@/lib/auth/session";
 import { SETTLEMENT_STATUS_LABELS } from "@/lib/constants";
 import { formatDate } from "@/lib/dates";
 import { formatCompactINR, formatINR } from "@/lib/money";
-import { getSettlementSummary, getSettlementsForPrincipal } from "@/lib/services/settlements";
+import { getSettlementsForPrincipal } from "@/lib/services/settlements";
 import { pluralize } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Settlements" };
@@ -33,6 +34,9 @@ export default async function SettlementsPage({
   searchParams: Promise<{ eventId?: string; status?: string }>;
 }) {
   const principal = await requireUser();
+  // Settlement records are part of the administrator/organizer reimbursement
+  // workflow and are not available to viewer accounts.
+  if (principal.role === "VIEWER") redirect("/reports?denied=settlements");
   const { eventId, status } = await searchParams;
   const events = await getAccessibleEvents(principal);
 
@@ -51,44 +55,30 @@ export default async function SettlementsPage({
 
   const selectedEvent = eventId ? events.find((event) => event.id === eventId) : undefined;
   const validStatus = status && STATUS_KEYS.includes(status as SettlementStatus) ? (status as SettlementStatus) : undefined;
-  const isViewer = principal.role === "VIEWER";
   const canReview = principal.role === "ADMIN";
 
   // Organizers see their own reimbursements; administrators see every settlement
-  // in scope. Viewers receive aggregate figures only.
-  const rows = isViewer
-    ? []
-    : await getSettlementsForPrincipal(principal, {
-        eventId: eventId || undefined,
-        organizerId: principal.role === "ORGANIZER" ? principal.id : undefined,
-      });
+  // in scope. The service enforces the same scoping independently of the page.
+  const rows = await getSettlementsForPrincipal(principal, {
+    eventId: eventId || undefined,
+    organizerId: principal.role === "ORGANIZER" ? principal.id : undefined,
+  });
 
   const visible = validStatus ? rows.filter((row) => row.status === validStatus) : rows;
 
-  let summary: Record<SettlementStatus, SummaryBucket>;
-  if (isViewer) {
-    const aggregates = await getSettlementSummary(principal, eventId || undefined);
-    summary = {
-      PENDING: aggregates.pending,
-      APPROVED: aggregates.approved,
-      PAID: aggregates.paid,
-      REJECTED: aggregates.rejected,
-    };
-  } else {
-    summary = rows.reduce<Record<SettlementStatus, SummaryBucket>>(
-      (acc, row) => {
-        acc[row.status].count += 1;
-        acc[row.status].amountPaise += row.approvedAmountPaise;
-        return acc;
-      },
-      {
-        PENDING: { count: 0, amountPaise: 0 },
-        APPROVED: { count: 0, amountPaise: 0 },
-        PAID: { count: 0, amountPaise: 0 },
-        REJECTED: { count: 0, amountPaise: 0 },
-      },
-    );
-  }
+  const summary = rows.reduce<Record<SettlementStatus, SummaryBucket>>(
+    (acc, row) => {
+      acc[row.status].count += 1;
+      acc[row.status].amountPaise += row.approvedAmountPaise;
+      return acc;
+    },
+    {
+      PENDING: { count: 0, amountPaise: 0 },
+      APPROVED: { count: 0, amountPaise: 0 },
+      PAID: { count: 0, amountPaise: 0 },
+      REJECTED: { count: 0, amountPaise: 0 },
+    },
+  );
 
   const outstanding = summary.PENDING.amountPaise + summary.APPROVED.amountPaise;
   return (
@@ -97,14 +87,12 @@ export default async function SettlementsPage({
         eyebrow="Reimbursements"
         title="Settlements"
         description={
-          isViewer
-            ? "Aggregate reimbursement figures for approved expenditure. Individual organizer payouts are not itemised for viewer accounts."
-            : principal.role === "ADMIN"
-              ? "Approve and pay organizer reimbursements. Payment appends an informational ledger entry because the expense was already recognised on approval."
-              : "Reimbursements owed to you for approved claims. Administrators approve and mark settlements as paid."
+          principal.role === "ADMIN"
+            ? "Approve and pay organizer reimbursements. Payment appends an informational ledger entry because the expense was already recognised on approval."
+            : "Reimbursements owed to you for approved claims. Administrators approve and mark settlements as paid."
         }
         actions={
-          eventId && !isViewer ? (
+          eventId ? (
             <Button asChild variant="outline" size="sm">
               <a href={`/api/export/settlements?eventId=${eventId}`}>
                 <Download className="h-3.5 w-3.5" /> Export CSV
@@ -176,33 +164,7 @@ export default async function SettlementsPage({
         </CardContent>
       </Card>
 
-      {isViewer ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-1.5">
-              <ShieldCheck className="h-4 w-4 text-primary" /> Aggregate view
-            </CardTitle>
-            <CardDescription>
-              Reimbursement totals are visible so you can understand cash position, but organizer identities and individual
-              payout records are restricted to administrators and the organizer concerned.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {STATUS_KEYS.map((key) => (
-                <div key={key} className="rounded-lg border p-3">
-                  <div className="flex items-center justify-between">
-                    <StatusBadge status={key} />
-                    <span className="text-[11.5px] text-muted-foreground">{pluralize(summary[key].count, "record")}</span>
-                  </div>
-                  <p className="mt-2 text-lg font-semibold tabular-nums">{formatINR(summary[key].amountPaise)}</p>
-                  <p className="text-[11px] text-muted-foreground">{SETTLEMENT_STATUS_LABELS[key]}</p>
-                </div>
-              ))}
-            </div>
-          </CardContent>
-        </Card>
-      ) : visible.length === 0 ? (
+      {visible.length === 0 ? (
         <EmptyState
           title={validStatus ? "No settlements with this status" : "No settlements yet"}
           description={

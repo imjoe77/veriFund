@@ -3,6 +3,7 @@ import "server-only";
 import type { ExpenseStatus, Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { recordAudit } from "@/lib/audit";
+import { recordNotification } from "@/lib/notifications";
 import { assertEventWrite, assertEventReview, getAccessibleEventIds, getEventAccess } from "@/lib/auth/access";
 import type { Principal } from "@/lib/auth/session";
 import { appendLedgerEntry } from "@/lib/services/ledger";
@@ -83,13 +84,39 @@ export async function createExpense(principal: Principal, input: ExpenseInput) {
       metadata: { reference: created.reference, categoryId: created.categoryId },
     });
 
+    await recordNotification(tx, {
+      type: "EXPENSE_SUBMITTED",
+      title: "Expense awaiting review",
+      message: `${principal.name} submitted ${created.reference} for ₹${(created.amountPaise / 100).toLocaleString("en-IN")} — ${created.vendorName}.`,
+      href: `/expenses/${created.id}`,
+      eventId: input.eventId,
+      actorId: principal.id,
+      entityType: "Expense",
+      entityId: created.id,
+    });
+
     return created;
   });
 
   // Run integrity checks after the claim is committed. A failure must not lose
   // the claim; the expense remains pending and the error is surfaced to the UI.
   try {
-    await runVerificationForExpense(expense.id, principal.id);
+    const verification = await runVerificationForExpense(expense.id, principal.id);
+    const { outcome } = verification;
+    if (outcome.status === "FLAGGED" || outcome.duplicates.length > 0) {
+      await recordNotification(db, {
+        type: "INTEGRITY_FLAGGED",
+        title: outcome.duplicates.length > 0 ? "Possible duplicate expense" : "High-risk expense flagged",
+        message: `${expense.reference} (${expense.vendorName}) scored ${outcome.riskScore}/100${outcome.duplicates.length > 0 ? ` with ${outcome.duplicates.length} duplicate match(es)` : ""}.`,
+        href: `/expenses/${expense.id}`,
+        eventId: expense.eventId,
+        actorId: principal.id,
+        entityType: "Expense",
+        entityId: expense.id,
+      }).catch((notificationError) => {
+        console.error("Failed to record integrity notification for", expense.id, notificationError);
+      });
+    }
   } catch (error) {
     console.error("Integrity check failed for", expense.id, error);
     await recordAudit(db, {
@@ -109,6 +136,7 @@ export async function createExpense(principal: Principal, input: ExpenseInput) {
 }
 
 export async function updateExpense(principal: Principal, expenseId: string, input: ExpenseInput) {
+  if (principal.role === "VIEWER") throw new Error("Viewers cannot edit expenses.");
   const expense = await db.expense.findUnique({ where: { id: expenseId } });
   if (!expense) throw new Error("Expense not found.");
   const access = await getEventAccess(expense.eventId);
@@ -166,9 +194,34 @@ export async function updateExpense(principal: Principal, expenseId: string, inp
         previousStatus: expense.status,
       },
     });
+
+    await recordNotification(tx, {
+      type: "EXPENSE_UPDATED",
+      title: "Expense updated for review",
+      message: `${principal.name} updated ${expense.reference} (${expense.vendorName}) to ₹${(input.amountPaise / 100).toLocaleString("en-IN")}.`,
+      href: `/expenses/${expenseId}`,
+      eventId: expense.eventId,
+      actorId: principal.id,
+      entityType: "Expense",
+      entityId: expenseId,
+    });
   });
 
-  await runVerificationForExpense(expenseId, principal.id);
+  const { outcome } = await runVerificationForExpense(expenseId, principal.id);
+  if (outcome.status === "FLAGGED" || outcome.duplicates.length > 0) {
+    await recordNotification(db, {
+      type: "INTEGRITY_FLAGGED",
+      title: outcome.duplicates.length > 0 ? "Possible duplicate expense" : "High-risk expense flagged",
+      message: `${expense.reference} (${expense.vendorName}) scored ${outcome.riskScore}/100${outcome.duplicates.length > 0 ? ` with ${outcome.duplicates.length} duplicate match(es)` : ""}.`,
+      href: `/expenses/${expenseId}`,
+      eventId: expense.eventId,
+      actorId: principal.id,
+      entityType: "Expense",
+      entityId: expenseId,
+    }).catch((notificationError) => {
+      console.error("Failed to record integrity notification for", expenseId, notificationError);
+    });
+  }
   return db.expense.findUniqueOrThrow({ where: { id: expenseId } });
 }
 
@@ -274,6 +327,50 @@ export async function reviewExpense(
       },
     });
 
+    // Direct outcome notification to the submitter. Broadcast review activity
+    // stays separate in the administrator feed (recipientId = null).
+    if (expense.submittedById !== principal.id) {
+      const amount = `₹${(expense.amountPaise / 100).toLocaleString("en-IN")}`;
+      const reason = notes?.trim();
+      if (decision === "APPROVE") {
+        await recordNotification(tx, {
+          type: "EXPENSE_APPROVED",
+          title: "Your expense was approved",
+          message: `${expense.reference} (${expense.vendorName}, ${amount}) was approved and posted to the ledger. A reimbursement settlement is now pending.`,
+          href: `/expenses/${expenseId}`,
+          eventId: expense.eventId,
+          actorId: principal.id,
+          recipientId: expense.submittedById,
+          entityType: "Expense",
+          entityId: expenseId,
+        });
+      } else if (decision === "REJECT") {
+        await recordNotification(tx, {
+          type: "EXPENSE_REJECTED",
+          title: "Your expense was rejected",
+          message: `${expense.reference} (${expense.vendorName}, ${amount}) was rejected.${reason ? ` Reason: ${reason}` : " No ledger entry was created."}`,
+          href: `/expenses/${expenseId}`,
+          eventId: expense.eventId,
+          actorId: principal.id,
+          recipientId: expense.submittedById,
+          entityType: "Expense",
+          entityId: expenseId,
+        });
+      } else {
+        await recordNotification(tx, {
+          type: "EXPENSE_CORRECTION_REQUESTED",
+          title: "Correction requested on your expense",
+          message: `${expense.reference} (${expense.vendorName}, ${amount}) needs a correction.${reason ? ` Reason: ${reason}` : ""} Edit the claim and resubmit it.`,
+          href: `/expenses/${expenseId}`,
+          eventId: expense.eventId,
+          actorId: principal.id,
+          recipientId: expense.submittedById,
+          entityType: "Expense",
+          entityId: expenseId,
+        });
+      }
+    }
+
     return tx.expense.findUniqueOrThrow({ where: { id: expenseId } });
   });
 }
@@ -362,6 +459,20 @@ export async function createExpenseCorrection(principal: Principal, input: Corre
       metadata: { originalExpenseId: original.id, deltaPaise: delta, reason: input.reason },
     });
 
+    if (original.submittedById !== principal.id) {
+      await recordNotification(tx, {
+        type: "EXPENSE_CORRECTED",
+        title: "Your expense was corrected",
+        message: `${original.reference} (${original.vendorName}) was corrected to ₹${(input.amountPaise / 100).toLocaleString("en-IN")}. Reason: ${input.reason}`,
+        href: `/expenses/${correction.id}`,
+        eventId: original.eventId,
+        actorId: principal.id,
+        recipientId: original.submittedById,
+        entityType: "Expense",
+        entityId: correction.id,
+      });
+    }
+
     return correction;
   });
 }
@@ -377,12 +488,37 @@ export type ExpenseFilters = {
 export async function listExpenses(principal: Principal, filters: ExpenseFilters = {}) {
   const scope = await getAccessibleEventIds(principal);
   const where: Prisma.ExpenseWhereInput = {};
-  if (scope !== "ALL") where.eventId = { in: scope };
-  if (filters.eventId) where.eventId = filters.eventId;
-  if (filters.status) where.status = filters.status;
+
+  // Event scope and the optional event filter must intersect, never replace
+  // each other. An explicit eventId outside scope returns nothing.
+  if (scope !== "ALL") {
+    if (filters.eventId) {
+      if (!scope.includes(filters.eventId)) return [];
+      where.eventId = filters.eventId;
+    } else {
+      where.eventId = { in: scope };
+    }
+  } else if (filters.eventId) {
+    where.eventId = filters.eventId;
+  }
+
+  // Organizers only ever see their own claims in list/register views.
+  if (principal.role === "ORGANIZER") {
+    if (filters.submittedById && filters.submittedById !== principal.id) return [];
+    where.submittedById = principal.id;
+  } else if (filters.submittedById) {
+    where.submittedById = filters.submittedById;
+  }
+
+  // Viewers only ever see verified expenditure.
+  if (principal.role === "VIEWER") {
+    if (filters.status && filters.status !== "VERIFIED") return [];
+    where.status = "VERIFIED";
+  } else if (filters.status) {
+    where.status = filters.status;
+  }
+
   if (filters.categoryId) where.categoryId = filters.categoryId;
-  if (filters.submittedById) where.submittedById = filters.submittedById;
-  if (principal.role === "VIEWER") where.status = "VERIFIED";
   if (filters.search) {
     where.OR = [
       { reference: { contains: filters.search, mode: "insensitive" } },
@@ -455,14 +591,20 @@ export async function getExpenseDetail(expenseId: string) {
 }
 
 export async function getReviewQueue(principal: Principal, eventId?: string) {
-  // Viewers have no review role; returning an empty queue also prevents
-  // pending/flagged amounts from leaking into aggregate dashboard widgets.
-  if (principal.role === "VIEWER") return [];
+  // The review queue is strictly an administrator view. Returning an empty
+  // queue for everyone else also prevents pending/flagged aggregates leaking.
+  if (principal.role !== "ADMIN") return [];
   const scope = await getAccessibleEventIds(principal);
+  if (scope !== "ALL") {
+    if (eventId) {
+      if (!scope.includes(eventId)) return [];
+    } else if (scope.length === 0) {
+      return [];
+    }
+  }
   return db.expense.findMany({
     where: {
-      ...(scope === "ALL" ? {} : { eventId: { in: scope } }),
-      ...(eventId ? { eventId } : {}),
+      ...(eventId ? { eventId } : scope === "ALL" ? {} : { eventId: { in: scope } }),
       status: { in: ["PENDING", "UNDER_REVIEW", "FLAGGED"] },
     },
     include: {

@@ -189,7 +189,11 @@ export async function loadForecastData(eventId: string, asOf = new Date()): Prom
 export async function saveForecast(principal: Principal, eventId: string) {
   const access = await getEventAccess(eventId);
   if (!access) throw new Error("Event not found.");
-  if (!access.canWrite) throw new Error("You do not have permission to run forecasts for this event.");
+  // Forecasts incorporate event-wide pending claims, so they are restricted to
+  // administrators with review access.
+  if (principal.role !== "ADMIN" || !access.canReview) {
+    throw new Error("You do not have permission to run forecasts for this event.");
+  }
 
   const payload = await loadForecastData(eventId);
   if (!payload) throw new Error("Event not found.");

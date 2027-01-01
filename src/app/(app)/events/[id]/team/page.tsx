@@ -21,6 +21,9 @@ export const metadata: Metadata = { title: "Event team" };
 export default async function EventTeamPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const access = await requireEventAccess(id);
+  const principal = access.principal;
+  const isAdmin = principal.role === "ADMIN";
+  const isOrganizer = principal.role === "ORGANIZER";
 
   const [event, members, users, claimStats] = await Promise.all([
     db.event.findUnique({ where: { id } }),
@@ -36,12 +39,16 @@ export default async function EventTeamPage({ params }: { params: Promise<{ id: 
           orderBy: { name: "asc" },
         })
       : Promise.resolve([]),
-    db.expense.groupBy({
-      by: ["submittedById"],
-      where: { eventId: id },
-      _count: { _all: true },
-      _sum: { amountPaise: true },
-    }),
+    // Administrators see every member's claim activity. Organizers see only
+    // their own totals; viewers see no claim statistics.
+    isAdmin || isOrganizer
+      ? db.expense.groupBy({
+          by: ["submittedById"],
+          where: { eventId: id, ...(isOrganizer ? { submittedById: principal.id } : {}) },
+          _count: { _all: true },
+          _sum: { amountPaise: true },
+        })
+      : Promise.resolve([]),
   ]);
   if (!event) notFound();
 
@@ -56,7 +63,7 @@ export default async function EventTeamPage({ params }: { params: Promise<{ id: 
       <PageHeader
         eyebrow="Access control"
         title={`Event team — ${event.name}`}
-        description="Event access is explicit. Organizers can write financial records for this event; viewers get a read-only, approved-only view. Administrators retain review rights regardless of assignment."
+        description="Event access is explicit. Organizers can write financial records and see their own claims for this event; viewers get a read-only, verified-only view. Administrators retain review rights regardless of assignment."
         backHref={`/events/${id}`}
         actions={
           <Button asChild variant="outline" size="sm">
@@ -68,7 +75,7 @@ export default async function EventTeamPage({ params }: { params: Promise<{ id: 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <StatCard label="Assigned members" value={members.length} icon={<Users className="h-4 w-4" />} />
         <StatCard label="Organizers" value={organizers} hint="Can submit claims and record income" accent="indigo" icon={<UserRoundCheck className="h-4 w-4" />} />
-        <StatCard label="Viewers" value={viewers} hint="Approved data only" accent="slate" icon={<ShieldCheck className="h-4 w-4" />} />
+        <StatCard label="Viewers" value={viewers} hint="Verified data only" accent="slate" icon={<ShieldCheck className="h-4 w-4" />} />
       </div>
 
       {access.canReview ? (
@@ -96,7 +103,9 @@ export default async function EventTeamPage({ params }: { params: Promise<{ id: 
       <Card>
         <CardHeader>
           <CardTitle>Members</CardTitle>
-          <CardDescription>Claim activity for this event.</CardDescription>
+          <CardDescription>
+            {isAdmin ? "Claim activity for this event." : isOrganizer ? "Your claim activity on this event." : "People assigned to this event."}
+          </CardDescription>
         </CardHeader>
         <CardContent className="pt-0">
           {members.length === 0 ? (
@@ -114,22 +123,26 @@ export default async function EventTeamPage({ params }: { params: Promise<{ id: 
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <p className="truncate text-[13.5px] font-semibold">{member.user.name}</p>
-                        <p className="flex items-center gap-1 truncate text-[11.5px] text-muted-foreground">
-                          <Mail className="h-3 w-3" /> {member.user.email}
-                        </p>
+                        {isAdmin || member.userId === principal.id ? (
+                          <p className="flex items-center gap-1 truncate text-[11.5px] text-muted-foreground">
+                            <Mail className="h-3 w-3" /> {member.user.email}
+                          </p>
+                        ) : null}
                       </div>
                       <Badge variant={member.role === "ORGANIZER" ? "info" : "muted"}>{member.role.toLowerCase()}</Badge>
                     </div>
-                    <dl className="mt-3 grid grid-cols-2 gap-2 text-[12px]">
-                      <div className="rounded-lg bg-muted/50 px-2.5 py-2">
-                        <dt className="text-[10.5px] uppercase tracking-wide text-muted-foreground">Claims</dt>
-                        <dd className="font-semibold tabular-nums">{stats?.count ?? 0}</dd>
-                      </div>
-                      <div className="rounded-lg bg-muted/50 px-2.5 py-2">
-                        <dt className="text-[10.5px] uppercase tracking-wide text-muted-foreground">Claimed value</dt>
-                        <dd className="font-semibold tabular-nums">{formatINR(stats?.amountPaise ?? 0)}</dd>
-                      </div>
-                    </dl>
+                    {isAdmin || (isOrganizer && member.userId === principal.id) ? (
+                      <dl className="mt-3 grid grid-cols-2 gap-2 text-[12px]">
+                        <div className="rounded-lg bg-muted/50 px-2.5 py-2">
+                          <dt className="text-[10.5px] uppercase tracking-wide text-muted-foreground">Claims</dt>
+                          <dd className="font-semibold tabular-nums">{stats?.count ?? 0}</dd>
+                        </div>
+                        <div className="rounded-lg bg-muted/50 px-2.5 py-2">
+                          <dt className="text-[10.5px] uppercase tracking-wide text-muted-foreground">Claimed value</dt>
+                          <dd className="font-semibold tabular-nums">{formatINR(stats?.amountPaise ?? 0)}</dd>
+                        </div>
+                      </dl>
+                    ) : null}
                     <p className="mt-2 text-[11px] text-muted-foreground">
                       {member.user.role.toLowerCase()} account · assigned {formatRelative(member.createdAt)}
                     </p>

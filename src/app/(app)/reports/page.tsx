@@ -22,7 +22,7 @@ import { CONTRIBUTION_TYPE_LABELS, EXPENSE_STATUS_LABELS, SETTLEMENT_STATUS_LABE
 import { formatDate, formatRelative } from "@/lib/dates";
 import { db } from "@/lib/db";
 import { settlementTotals } from "@/lib/finance/calc";
-import { loadEventFinancials } from "@/lib/finance/snapshot";
+import { loadEventFinancialsFor } from "@/lib/finance/snapshot";
 import { formatCompactINR, formatINR, percentOf } from "@/lib/money";
 import { pluralize } from "@/lib/utils";
 
@@ -56,9 +56,11 @@ export default async function ReportsPage({
 
   const selected = events.find((event) => event.id === eventId) ?? events.find((event) => event.status === "ACTIVE") ?? events[0];
   const isViewer = principal.role === "VIEWER";
+  const isAdmin = principal.role === "ADMIN";
+  const isOrganizer = principal.role === "ORGANIZER";
 
   const [financial, contributionRows, expenseRows, ledgerEntries, forecast, settlements] = await Promise.all([
-    loadEventFinancials(selected.id),
+    loadEventFinancialsFor(principal, selected.id),
     db.contribution.groupBy({
       by: ["type"],
       where: { eventId: selected.id },
@@ -67,24 +69,37 @@ export default async function ReportsPage({
     }),
     db.expense.groupBy({
       by: ["status"],
-      where: { eventId: selected.id, ...(isViewer ? { status: "VERIFIED" as const } : {}) },
+      where: {
+        eventId: selected.id,
+        // Viewers see verified claims only; organizers see only their own
+        // claims; administrators see every claim on the event.
+        ...(isViewer ? { status: "VERIFIED" as const } : isOrganizer ? { submittedById: principal.id } : {}),
+      },
       _sum: { amountPaise: true },
       _count: { _all: true },
     }),
     db.ledgerEntry.findMany({
-      where: { eventId: selected.id },
+      where: {
+        eventId: selected.id,
+        // Individual settlement payouts are administrator-only.
+        ...(isAdmin ? {} : { transactionType: { not: "SETTLEMENT" as const } }),
+      },
       orderBy: { createdAt: "asc" },
       select: { transactionType: true, amountPaise: true, createdAt: true },
     }),
-    db.budgetForecast.findFirst({ where: { eventId: selected.id }, orderBy: { createdAt: "desc" } }),
-    db.settlement.findMany({
-      where: {
-        eventId: selected.id,
-        // Organizers only see reimbursements owed to them.
-        ...(principal.role === "ORGANIZER" ? { organizerId: principal.id } : {}),
-      },
-      select: { approvedAmountPaise: true, status: true },
-    }),
+    isAdmin
+      ? db.budgetForecast.findFirst({ where: { eventId: selected.id }, orderBy: { createdAt: "desc" } })
+      : Promise.resolve(null),
+    isViewer
+      ? Promise.resolve([])
+      : db.settlement.findMany({
+          where: {
+            eventId: selected.id,
+            // Organizers only see reimbursements owed to them.
+            ...(isOrganizer ? { organizerId: principal.id } : {}),
+          },
+          select: { approvedAmountPaise: true, status: true },
+        }),
   ]);
 
   if (!financial) notFound();
@@ -168,8 +183,10 @@ export default async function ReportsPage({
         title={`Report — ${selected.name}`}
         description={
           isViewer
-            ? "A printable summary of verified income and expenditure for this event. Pending claims are excluded."
-            : "A printable, auditable summary of budget, contributions, expenditure, settlements and forecast. Export any register as CSV."
+            ? "A printable summary of verified income and expenditure for this event. Pending, flagged and rejected claims are excluded."
+            : isOrganizer
+              ? "A printable summary of event budget, contributions and your claims, reimbursements and approved expenditure. Export any register as CSV."
+              : "A printable, auditable summary of budget, contributions, expenditure, settlements and forecast. Export any register as CSV."
         }
         actions={
           <>
@@ -269,9 +286,13 @@ export default async function ReportsPage({
           />
         ) : (
           <StatCard
-            label="Pending commitments"
+            label={isOrganizer ? "Your pending claims" : "Pending commitments"}
             value={formatCompactINR(snapshot.pendingExpensePaise + snapshot.flaggedExpensePaise)}
-            hint={`${formatINR(snapshot.flaggedExpensePaise)} flagged · ${formatINR(settlement.approvedUnpaidPaise + settlement.pendingPaise)} unsettled`}
+            hint={
+              isOrganizer
+                ? `${formatINR(snapshot.flaggedExpensePaise)} of yours flagged · ${formatINR(settlement.approvedUnpaidPaise + settlement.pendingPaise)} of your reimbursements unsettled`
+                : `${formatINR(snapshot.flaggedExpensePaise)} flagged · ${formatINR(settlement.approvedUnpaidPaise + settlement.pendingPaise)} unsettled`
+            }
             icon={<BarChart3 className="h-4 w-4" />}
             accent="amber"
           />
@@ -437,7 +458,13 @@ export default async function ReportsPage({
         <Card>
           <CardHeader>
             <CardTitle>Expenditure by status</CardTitle>
-            <CardDescription>{isViewer ? "Verified claims only." : "Every claim on the event by review status."}</CardDescription>
+            <CardDescription>
+              {isViewer
+                ? "Verified claims only."
+                : isOrganizer
+                  ? "Your claims on this event by review status."
+                  : "Every claim on the event by review status."}
+            </CardDescription>
           </CardHeader>
           <CardContent className="pt-0">
             <Table>
@@ -464,11 +491,16 @@ export default async function ReportsPage({
         </Card>
       </div>
 
-      <div className={isViewer ? "grid grid-cols-1 gap-4" : "grid grid-cols-1 gap-4 lg:grid-cols-2"}>
+      {!isViewer ? (
+      <div className={isAdmin ? "grid grid-cols-1 gap-4 lg:grid-cols-2" : "grid grid-cols-1 gap-4"}>
         <Card>
           <CardHeader>
-            <CardTitle>Settlement position</CardTitle>
-            <CardDescription>Reimbursements requested for approved claims on this event.</CardDescription>
+            <CardTitle>{isOrganizer ? "Your settlement position" : "Settlement position"}</CardTitle>
+            <CardDescription>
+              {isOrganizer
+                ? "Reimbursements requested for your approved claims on this event."
+                : "Reimbursements requested for approved claims on this event."}
+            </CardDescription>
           </CardHeader>
           <CardContent className="pt-0">
             <Table>
@@ -493,12 +525,12 @@ export default async function ReportsPage({
             </Table>
             <div className="mt-3 grid grid-cols-1 gap-2 text-[12px] text-muted-foreground sm:grid-cols-2">
               <p>Approved unpaid: <span className="font-medium text-foreground">{formatINR(settlement.approvedUnpaidPaise)}</span></p>
-              <p>Paid to organizers: <span className="font-medium text-foreground">{formatINR(settlement.paidPaise)}</span></p>
+              <p>{isOrganizer ? "Paid to you" : "Paid to organizers"}: <span className="font-medium text-foreground">{formatINR(settlement.paidPaise)}</span></p>
             </div>
           </CardContent>
         </Card>
 
-        {!isViewer ? (
+        {isAdmin ? (
         <Card>
           <CardHeader className="flex-row items-start justify-between space-y-0">
             <div>
@@ -544,6 +576,7 @@ export default async function ReportsPage({
         </Card>
         ) : null}
       </div>
+      ) : null}
 
       <p className="text-[11px] text-muted-foreground">
         Generated from the VeriFund append-only ledger. Amounts are shown in Indian Rupees and stored as integer paise. Report

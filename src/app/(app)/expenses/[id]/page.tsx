@@ -86,14 +86,34 @@ export default async function ExpenseDetailPage({
 
   const access = await getEventAccess(expense.eventId);
   if (!access) notFound();
-  if (access.isViewer && expense.status !== "VERIFIED") notFound();
 
-  const auditLogs = await db.auditLog.findMany({
-    where: { entityType: "Expense", entityId: id },
-    include: { actor: { select: { name: true, role: true } } },
-    orderBy: { createdAt: "desc" },
-    take: 12,
-  });
+  const isAdmin = access.canReview;
+  const isEventViewer = access.isViewer || principal.role === "VIEWER";
+  const isOrganizerActor = !isAdmin && !isEventViewer;
+  const isOwn = expense.submittedById === principal.id;
+
+  // Viewers only see verified claims. Organizers see their own claims in any
+  // status plus other people's claims only once verified.
+  if (isEventViewer && expense.status !== "VERIFIED") notFound();
+  if (isOrganizerActor && !isOwn && expense.status !== "VERIFIED") notFound();
+
+  const showIntegrity = isAdmin;
+  const showReviewNotes = isAdmin || (isOrganizerActor && isOwn);
+  const showReceiptOcr = isAdmin || (isOrganizerActor && isOwn);
+  const showReceiptGate = isAdmin;
+  const showSettlement = isAdmin || (isOrganizerActor && isOwn);
+  const showCorrectionLinks = isAdmin || (isOrganizerActor && isOwn);
+  const showTimeline = isAdmin || (isOrganizerActor && isOwn);
+  const showRightColumn = isAdmin || (isOrganizerActor && isOwn);
+
+  const auditLogs = isAdmin
+    ? await db.auditLog.findMany({
+        where: { entityType: "Expense", entityId: id },
+        include: { actor: { select: { name: true, role: true } } },
+        orderBy: { createdAt: "desc" },
+        take: 12,
+      })
+    : [];
 
   const latest = expense.verificationResults[0];
   const rules = latest ? parseRules(latest.triggeredRules) : [];
@@ -106,7 +126,9 @@ export default async function ExpenseDetailPage({
         explanation: latest.explanation,
       })
     : [];
-  const canRerun = access.canReview || expense.submittedById === principal.id;
+  // Integrity re-runs are an administrator-only review control.
+  const canRerun = access.canReview;
+  const canEdit = isAdmin || (isOrganizerActor && isOwn);
   const openForReview = ["PENDING", "UNDER_REVIEW", "FLAGGED"].includes(expense.status);
   const riskTone = !latest
     ? "slate"
@@ -136,9 +158,9 @@ export default async function ExpenseDetailPage({
             status={expense.status}
             amountPaise={expense.amountPaise}
             canReview={access.canReview}
-            canEdit={expense.submittedById === principal.id || access.canReview}
+            canEdit={canEdit}
             isCorrection={expense.isCorrection}
-            settlementStatus={expense.settlement?.status ?? null}
+            settlementStatus={showSettlement ? expense.settlement?.status ?? null : null}
           />
         }
       />
@@ -146,28 +168,37 @@ export default async function ExpenseDetailPage({
       {created ? <Alert variant="success" title="Claim submitted">The integrity engine has run and the claim is in the review flow.</Alert> : null}
       {updated ? <Alert variant="success" title="Claim updated">The claim was re-verified and returned to the review queue.</Alert> : null}
 
-      {expense.status === "FLAGGED" ? (
+      {isAdmin && expense.status === "FLAGGED" ? (
         <Alert variant="danger" title="Flagged by the integrity engine">
           Risk score {latest?.riskScore ?? 0}/100. A flag is a prompt for human review, not a finding of fraud. Review the rules and evidence before deciding.
         </Alert>
       ) : null}
-      {expense.status === "UNDER_REVIEW" ? (
+      {expense.status === "UNDER_REVIEW" && (isAdmin || (isOrganizerActor && isOwn)) ? (
         <Alert variant="warning" title="Correction requested">
           {expense.reviewNotes ?? "An administrator has requested a correction. The submitter can edit and resubmit this claim."}
         </Alert>
       ) : null}
-      {expense.status === "REJECTED" ? (
+      {expense.status === "REJECTED" && (isAdmin || (isOrganizerActor && isOwn)) ? (
         <Alert variant="danger" title="Claim rejected">
           {expense.reviewNotes ?? "This claim was rejected and never reached the ledger. Rejected records are immutable."}
         </Alert>
       ) : null}
       {expense.status === "VERIFIED" ? (
-        <Alert variant="success" title="Approved and recognised in the ledger">
-          {formatINR(expense.amountPaise)} was posted as expenditure. Settlement status: {expense.settlement?.status?.toLowerCase() ?? "not tracked"}. Approved amounts are immutable; use a correction record if needed.
-        </Alert>
+        isAdmin ? (
+          <Alert variant="success" title="Approved and recognised in the ledger">
+            {formatINR(expense.amountPaise)} was posted as expenditure. Settlement status: {expense.settlement?.status?.toLowerCase() ?? "not tracked"}. Approved amounts are immutable; use a correction record if needed.
+          </Alert>
+        ) : (
+          <Alert variant="success" title="Verified expenditure">
+            {formatINR(expense.amountPaise)} was verified and posted as expenditure.
+            {showSettlement && expense.settlement
+              ? ` Settlement status: ${expense.settlement.status.toLowerCase()}.`
+              : ""}
+          </Alert>
+        )
       ) : null}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${isAdmin ? "xl:grid-cols-4" : "xl:grid-cols-3"}`}>
         <div className="surface p-4">
           <p className="text-[12px] font-medium text-muted-foreground">Claimed amount</p>
           <p className="mt-1 text-2xl font-semibold tabular-nums">{formatINR(expense.amountPaise)}</p>
@@ -181,18 +212,24 @@ export default async function ExpenseDetailPage({
         <div className="surface p-4">
           <p className="text-[12px] font-medium text-muted-foreground">Evidence</p>
           <p className="mt-1 text-2xl font-semibold tabular-nums">{expense.receipts.length}</p>
-          <p className="mt-1 text-[11.5px] text-muted-foreground">{expense.receipts.filter((receipt) => receipt.ocrStatus === "PROCESSED").length} scanned with OCR</p>
-        </div>
-        <div className="surface p-4">
-          <p className="text-[12px] font-medium text-muted-foreground">Integrity risk</p>
-          <p className={`mt-1 text-2xl font-semibold tabular-nums ${riskTone === "danger" ? "text-red-600" : riskTone === "warning" ? "text-amber-600" : "text-emerald-600"}`}>
-            {latest ? `${latest.riskScore}/100` : "Not run"}
+          <p className="mt-1 text-[11.5px] text-muted-foreground">
+            {showReceiptOcr
+              ? `${expense.receipts.filter((receipt) => receipt.ocrStatus === "PROCESSED").length} scanned with OCR`
+              : "Supporting evidence"}
           </p>
-          <p className="mt-1 text-[11.5px] text-muted-foreground">{latest ? `${pluralize(rules.length, "rule")} triggered` : "Re-run checks below"}</p>
         </div>
+        {isAdmin ? (
+          <div className="surface p-4">
+            <p className="text-[12px] font-medium text-muted-foreground">Integrity risk</p>
+            <p className={`mt-1 text-2xl font-semibold tabular-nums ${riskTone === "danger" ? "text-red-600" : riskTone === "warning" ? "text-amber-600" : "text-emerald-600"}`}>
+              {latest ? `${latest.riskScore}/100` : "Not run"}
+            </p>
+            <p className="mt-1 text-[11.5px] text-muted-foreground">{latest ? `${pluralize(rules.length, "rule")} triggered` : "Re-run checks below"}</p>
+          </div>
+        ) : null}
       </div>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
+      <div className={`grid grid-cols-1 gap-4 ${showRightColumn ? "lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]" : ""}`}>
         <div className="space-y-4">
           <Card>
             <CardHeader className="flex-row items-start justify-between space-y-0">
@@ -233,14 +270,19 @@ export default async function ExpenseDetailPage({
                 <div>
                   <dt className="text-[11px] uppercase tracking-wide text-muted-foreground">Submitted by</dt>
                   <dd className="mt-0.5 flex items-center gap-1.5 font-medium">
-                    <UserRound className="h-3.5 w-3.5 text-muted-foreground" /> {expense.submittedBy.name} <span className="text-[11px] text-muted-foreground">({expense.submittedBy.email})</span>
+                    <UserRound className="h-3.5 w-3.5 text-muted-foreground" /> {expense.submittedBy.name}
+                    {isAdmin ? (
+                      <span className="text-[11px] text-muted-foreground">({expense.submittedBy.email})</span>
+                    ) : null}
                   </dd>
                 </div>
-                <div>
-                  <dt className="text-[11px] uppercase tracking-wide text-muted-foreground">Reviewer</dt>
-                  <dd className="mt-0.5 font-medium">{expense.reviewedBy?.name ?? "Not reviewed yet"}</dd>
-                </div>
-                {expense.reviewNotes ? (
+                {isAdmin ? (
+                  <div>
+                    <dt className="text-[11px] uppercase tracking-wide text-muted-foreground">Reviewer</dt>
+                    <dd className="mt-0.5 font-medium">{expense.reviewedBy?.name ?? "Not reviewed yet"}</dd>
+                  </div>
+                ) : null}
+                {expense.reviewNotes && showReviewNotes ? (
                   <div className="sm:col-span-2 rounded-lg bg-muted/60 p-3">
                     <dt className="text-[11px] uppercase tracking-wide text-muted-foreground">Review notes</dt>
                     <dd className="mt-0.5 leading-relaxed">{expense.reviewNotes}</dd>
@@ -252,15 +294,23 @@ export default async function ExpenseDetailPage({
 
           <Card>
             <CardHeader>
-              <CardTitle>Receipts & OCR</CardTitle>
-              <CardDescription>Files are stored privately and served through an authenticated route. Hashes support duplicate detection.</CardDescription>
+              <CardTitle>{showReceiptOcr ? "Receipts & OCR" : "Receipts"}</CardTitle>
+              <CardDescription>
+                {showReceiptGate
+                  ? "Files are stored privately and served through an authenticated route. Hashes support duplicate detection."
+                  : "Supporting files are stored privately and served through an authenticated route."}
+              </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               {expense.receipts.length === 0 ? (
                 <div className="rounded-lg border border-dashed px-4 py-8 text-center">
                   <FileImage className="mx-auto h-6 w-6 text-muted-foreground" />
                   <p className="mt-2 text-[13px] font-medium">No receipt attached</p>
-                  <p className="mt-0.5 text-[11.5px] text-muted-foreground">The integrity engine applied the missing-receipt rule.</p>
+                  <p className="mt-0.5 text-[11.5px] text-muted-foreground">
+                    {isAdmin
+                      ? "The integrity engine applied the missing-receipt rule."
+                      : "No supporting file is attached to this claim."}
+                  </p>
                 </div>
               ) : (
                 expense.receipts.map((receipt) => {
@@ -276,11 +326,12 @@ export default async function ExpenseDetailPage({
                             {receipt.fileName}
                           </p>
                           <p className="mt-0.5 text-[11px] text-muted-foreground">
-                            {(receipt.sizeBytes / 1024).toFixed(0)} KB · SHA-256 {receipt.sha256.slice(0, 12)}… · {formatRelative(receipt.createdAt)}
+                            {(receipt.sizeBytes / 1024).toFixed(0)} KB
+                            {showReceiptGate ? ` · SHA-256 ${receipt.sha256.slice(0, 12)}…` : ""} · {formatRelative(receipt.createdAt)}
                           </p>
                         </div>
                         <div className="flex items-center gap-2">
-                          <StatusBadge status={receipt.ocrStatus} />
+                          {showReceiptOcr ? <StatusBadge status={receipt.ocrStatus} /> : null}
                           <Button asChild variant="outline" size="sm">
                             <a href={`/api/receipts/${receipt.id}`} target="_blank" rel="noreferrer">
                               Open
@@ -289,63 +340,65 @@ export default async function ExpenseDetailPage({
                         </div>
                       </div>
 
-                      <div
-                        className={cn(
-                          "mt-3 rounded-lg border px-3 py-2.5",
-                          receipt.documentCheckStatus === "VERIFIED"
-                            ? "border-emerald-200 bg-emerald-50/60"
-                            : receipt.documentCheckStatus === "REJECTED"
-                              ? "border-red-200 bg-red-50/70"
-                              : "border-amber-200 bg-amber-50/70",
-                        )}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p
-                            className={cn(
-                              "flex items-center gap-1.5 text-[11.5px] font-semibold",
-                              receipt.documentCheckStatus === "VERIFIED"
-                                ? "text-emerald-800"
-                                : receipt.documentCheckStatus === "REJECTED"
-                                  ? "text-red-800"
-                                  : "text-amber-800",
-                            )}
-                          >
-                            {receipt.documentCheckStatus === "VERIFIED" ? (
-                              <ShieldCheck className="h-3.5 w-3.5" />
-                            ) : (
-                              <ShieldAlert className="h-3.5 w-3.5" />
-                            )}
-                            {receipt.documentCheckStatus === "VERIFIED"
-                              ? "Receipt authenticity gate passed"
+                      {showReceiptGate ? (
+                        <div
+                          className={cn(
+                            "mt-3 rounded-lg border px-3 py-2.5",
+                            receipt.documentCheckStatus === "VERIFIED"
+                              ? "border-emerald-200 bg-emerald-50/60"
                               : receipt.documentCheckStatus === "REJECTED"
-                                ? "Receipt authenticity gate failed"
-                                : "Receipt authenticity not automatically confirmed"}
-                            {docCheck?.documentLabel ? ` · ${docCheck.documentLabel}` : ""}
-                          </p>
-                          {docCheck ? (
-                            <span className="text-[10.5px] font-medium text-muted-foreground">
-                              {DOCUMENT_PROVIDER_LABELS[docCheck.provider] ?? docCheck.provider}
-                              {docCheck.model ? ` (${docCheck.model})` : ""} ·{" "}
-                              {Math.round((docCheck.confidence ?? 0) * 100)}% confidence
-                            </span>
+                                ? "border-red-200 bg-red-50/70"
+                                : "border-amber-200 bg-amber-50/70",
+                          )}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p
+                              className={cn(
+                                "flex items-center gap-1.5 text-[11.5px] font-semibold",
+                                receipt.documentCheckStatus === "VERIFIED"
+                                  ? "text-emerald-800"
+                                  : receipt.documentCheckStatus === "REJECTED"
+                                    ? "text-red-800"
+                                    : "text-amber-800",
+                              )}
+                            >
+                              {receipt.documentCheckStatus === "VERIFIED" ? (
+                                <ShieldCheck className="h-3.5 w-3.5" />
+                              ) : (
+                                <ShieldAlert className="h-3.5 w-3.5" />
+                              )}
+                              {receipt.documentCheckStatus === "VERIFIED"
+                                ? "Receipt authenticity gate passed"
+                                : receipt.documentCheckStatus === "REJECTED"
+                                  ? "Receipt authenticity gate failed"
+                                  : "Receipt authenticity not automatically confirmed"}
+                              {docCheck?.documentLabel ? ` · ${docCheck.documentLabel}` : ""}
+                            </p>
+                            {docCheck ? (
+                              <span className="text-[10.5px] font-medium text-muted-foreground">
+                                {DOCUMENT_PROVIDER_LABELS[docCheck.provider] ?? docCheck.provider}
+                                {docCheck.model ? ` (${docCheck.model})` : ""} ·{" "}
+                                {Math.round((docCheck.confidence ?? 0) * 100)}% confidence
+                              </span>
+                            ) : null}
+                          </div>
+                          {docCheck?.reason ? (
+                            <p className="mt-1 text-[11.5px] leading-relaxed opacity-90">{docCheck.reason}</p>
+                          ) : null}
+                          {docCheck?.signals && docCheck.signals.length > 0 ? (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {docCheck.signals.map((signal, index) => (
+                                <span
+                                  key={`${signal}-${index}`}
+                                  className="rounded-full border border-black/10 bg-white/70 px-2 py-0.5 text-[10.5px] font-medium text-foreground/80"
+                                >
+                                  {signal}
+                                </span>
+                              ))}
+                            </div>
                           ) : null}
                         </div>
-                        {docCheck?.reason ? (
-                          <p className="mt-1 text-[11.5px] leading-relaxed opacity-90">{docCheck.reason}</p>
-                        ) : null}
-                        {docCheck?.signals && docCheck.signals.length > 0 ? (
-                          <div className="mt-2 flex flex-wrap gap-1.5">
-                            {docCheck.signals.map((signal, index) => (
-                              <span
-                                key={`${signal}-${index}`}
-                                className="rounded-full border border-black/10 bg-white/70 px-2 py-0.5 text-[10.5px] font-medium text-foreground/80"
-                              >
-                                {signal}
-                              </span>
-                            ))}
-                          </div>
-                        ) : null}
-                      </div>
+                      ) : null}
 
                       {isImage ? (
                         <a href={`/api/receipts/${receipt.id}`} target="_blank" rel="noreferrer" className="mt-3 block overflow-hidden rounded-lg border bg-muted/20">
@@ -355,7 +408,7 @@ export default async function ExpenseDetailPage({
                         </a>
                       ) : null}
 
-                      {fields ? (
+                      {showReceiptOcr && fields ? (
                         <div className="mt-3 rounded-lg bg-emerald-50/60 p-3">
                           <p className="flex items-center gap-1.5 text-[11.5px] font-semibold text-emerald-800">
                             <Sparkles className="h-3.5 w-3.5" /> OCR read {Math.round((fields.confidence ?? 0) * 100)}% of key fields
@@ -380,11 +433,11 @@ export default async function ExpenseDetailPage({
                           </dl>
                           {fields.notes ? <p className="mt-2 text-[11px] text-muted-foreground">{fields.notes}</p> : null}
                         </div>
-                      ) : receipt.ocrError ? (
+                      ) : showReceiptOcr && receipt.ocrError ? (
                         <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-[11.5px] text-amber-800">{receipt.ocrError}</p>
                       ) : null}
 
-                      {receipt.ocrText ? (
+                      {showReceiptOcr && receipt.ocrText ? (
                         <details className="mt-3">
                           <summary className="cursor-pointer text-[11.5px] font-medium text-muted-foreground hover:text-foreground">
                             View raw OCR text
@@ -399,6 +452,8 @@ export default async function ExpenseDetailPage({
             </CardContent>
           </Card>
 
+          {showIntegrity ? (
+          <>
           <Card>
             <CardHeader>
               <CardTitle>Duplicate analysis</CardTitle>
@@ -482,9 +537,14 @@ export default async function ExpenseDetailPage({
               )}
             </CardContent>
           </Card>
+          </>
+          ) : null}
         </div>
 
+        {showRightColumn ? (
         <div className="space-y-4">
+          {showIntegrity ? (
+          <>
           <Card>
             <CardHeader className="flex-row items-start justify-between space-y-0">
               <div>
@@ -581,8 +641,10 @@ export default async function ExpenseDetailPage({
               </CardContent>
             </Card>
           ) : null}
+          </>
+          ) : null}
 
-          {expense.settlement && !access.isViewer ? (
+          {showSettlement && expense.settlement ? (
             <Card>
               <CardHeader className="flex-row items-start justify-between space-y-0">
                 <div>
@@ -616,7 +678,7 @@ export default async function ExpenseDetailPage({
             </Card>
           ) : null}
 
-          {expense.correctionOf ? (
+          {showCorrectionLinks && expense.correctionOf ? (
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-1.5">
@@ -634,7 +696,7 @@ export default async function ExpenseDetailPage({
             </Card>
           ) : null}
 
-          {expense.corrections.length > 0 ? (
+          {showCorrectionLinks && expense.corrections.length > 0 ? (
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-1.5">
@@ -657,6 +719,7 @@ export default async function ExpenseDetailPage({
             </Card>
           ) : null}
 
+          {showTimeline ? (
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-1.5">
@@ -671,7 +734,7 @@ export default async function ExpenseDetailPage({
                   <p className="text-[11px] text-muted-foreground">{formatDateTime(expense.submittedAt)}</p>
                 </div>
               </div>
-              {latest ? (
+              {isAdmin && latest ? (
                 <div className="flex gap-2">
                   <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-amber-500" />
                   <div>
@@ -700,10 +763,12 @@ export default async function ExpenseDetailPage({
               ) : null}
             </CardContent>
           </Card>
+          ) : null}
         </div>
+        ) : null}
       </div>
 
-      {openForReview && !access.canReview ? (
+      {isOrganizerActor && isOwn && openForReview ? (
         <Alert variant="info" title="Waiting for administrator review">
           <ReceiptIcon className="mr-1 inline h-3.5 w-3.5" /> This claim is in the review queue. You will see the outcome and any reimbursement here.
           {expense.reviewedAt ? ` Last updated ${formatRelative(expense.reviewedAt)}.` : ""}

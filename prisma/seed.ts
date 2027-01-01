@@ -19,6 +19,7 @@ const rs = (rupees: number) => rupees * 100;
 const d = (value: string) => new Date(`${value}T00:00:00.000+05:30`);
 
 const TABLES = [
+  "Notification",
   "LedgerEntry",
   "DuplicateMatch",
   "VerificationResult",

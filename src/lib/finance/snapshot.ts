@@ -1,6 +1,8 @@
 import "server-only";
 
+import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
+import type { Principal } from "@/lib/auth/session";
 import { computeFinancialSnapshot, type ExpenseLike, type FinancialSnapshot } from "@/lib/finance/calc";
 
 export type EventFinancialData = {
@@ -19,6 +21,33 @@ export type EventFinancialData = {
 };
 
 export async function loadEventFinancials(eventId: string): Promise<EventFinancialData | null> {
+  return loadEventFinancialsWithWhere(eventId, { eventId });
+}
+
+/**
+ * Role-scoped financial snapshot:
+ * - ADMIN: every claim on the event.
+ * - ORGANIZER: all verified event expenditure (approved, event-level) plus
+ *   only their OWN pending/flagged/rejected claims.
+ * - VIEWER: verified expenditure only; zero pending/flagged.
+ */
+export async function loadEventFinancialsFor(
+  principal: Pick<Principal, "id" | "role">,
+  eventId: string,
+): Promise<EventFinancialData | null> {
+  const where: Prisma.ExpenseWhereInput = { eventId };
+  if (principal.role === "VIEWER") {
+    where.status = "VERIFIED";
+  } else if (principal.role === "ORGANIZER") {
+    where.OR = [{ status: "VERIFIED" }, { submittedById: principal.id }];
+  }
+  return loadEventFinancialsWithWhere(eventId, where);
+}
+
+async function loadEventFinancialsWithWhere(
+  eventId: string,
+  expenseWhere: Prisma.ExpenseWhereInput,
+): Promise<EventFinancialData | null> {
   const event = await db.event.findUnique({
     where: { id: eventId },
     include: { allocations: { orderBy: { name: "asc" } } },
@@ -26,7 +55,7 @@ export async function loadEventFinancials(eventId: string): Promise<EventFinanci
   if (!event) return null;
 
   const expenses = await db.expense.findMany({
-    where: { eventId },
+    where: expenseWhere,
     select: {
       id: true,
       categoryId: true,
@@ -68,7 +97,7 @@ export async function loadEventFinancials(eventId: string): Promise<EventFinanci
 
 /** Approved spend only (used by viewer-facing pages). */
 export async function loadPublicEventFinancials(eventId: string): Promise<FinancialSnapshot | null> {
-  const data = await loadEventFinancials(eventId);
+  const data = await loadEventFinancialsWithWhere(eventId, { eventId, status: "VERIFIED" });
   if (!data) return null;
   return data.snapshot;
 }

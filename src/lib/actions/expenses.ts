@@ -184,7 +184,8 @@ export async function rerunIntegrityAction(formData: FormData): Promise<ActionRe
     const expense = await db.expense.findUnique({ where: { id: expenseId } });
     if (!expense) return { ok: false, message: "Expense not found." };
     const access = await getEventAccess(expense.eventId);
-    if (!access || (!access.canReview && expense.submittedById !== principal.id)) {
+    // Integrity checks are an administrator review control only.
+    if (!access || !access.canReview) {
       return { ok: false, message: "You do not have permission to re-run checks for this expense." };
     }
     const { outcome } = await runVerificationForExpense(expenseId, principal.id);

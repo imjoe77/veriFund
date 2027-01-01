@@ -65,9 +65,9 @@ Risk thresholds:
 
 Rules, weights and parameters are editable at **Settings → Verification**. The engine is an indicator for human review, not an automated fraud verdict.
 
-### Predictive budget intelligence
+### Predictive budget intelligence (administrators only)
 
-The forecast is intentionally explainable:
+The forecast is intentionally explainable and the Intelligence page is restricted to administrators:
 
 - **Spending window:** starts 14 days before the event and ends on the event end date. Progress is clamped between 5% and 100%.
 - **Commitment baseline:** approved spend + expected value of claims under review + planned but unsubmitted category spend.
@@ -77,7 +77,7 @@ The forecast is intentionally explainable:
 - **Blend:** run-rate 0.55, baseline 0.45, historical 0.30 (normalised), floored at approved + expected pending.
 - **Completed events:** prediction becomes actual spend + expected pending claims.
 
-The UI exposes method, confidence, progress, component weights, per-category predictions and overrun warnings. Saved forecasts are available in reports.
+The UI exposes method, confidence, progress, component weights, per-category predictions and overrun warnings. Saved forecasts are visible on the Intelligence page and in the administrator report view.
 
 ### Append-only ledger and settlements
 
@@ -102,7 +102,7 @@ The first thing that happens to every upload is a document check: VeriFund confi
 ### Receipts, OCR and storage
 
 - Receipts are stored locally under `.data/receipts` by default, outside the public folder.
-- Files are served only through authenticated `/api/receipts/[id]`; viewers can only open receipts attached to verified expenses.
+- Files are served only through authenticated `/api/receipts/[id]`; administrators can open any receipt, organizers their own claims' receipts plus verified ones, and viewers only receipts attached to verified expenses.
 - Cloudinary storage is supported with local fallback and a visible warning if cloud upload fails.
 - OCR extracts vendor, invoice number, date, amount and tax with transparent heuristics. OCR output is always a suggestion and must be confirmed manually.
 - PDFs are stored for review but are not OCR-processed.
@@ -110,9 +110,10 @@ The first thing that happens to every upload is a document check: VeriFund confi
 ### Reporting and administration
 
 - Dashboard with budget utilisation, category spend, cashflow and alerts.
-- Per-event report with income, category allocations, expense status, settlement position and forecast.
+- Role-scoped per-event report with income, category allocations and expense status; settlement position and forecasts are restricted to administrators.
 - CSV exports for expenses, contributions, ledger and settlements.
 - Admin user management, role changes and account deactivation.
+- Role-aware notification bell. Administrators receive a broadcast review feed (expense submissions/updates, receipt uploads, budget reallocation requests and high-risk integrity alerts). Organizers receive direct outcome notifications for their own claims and reimbursements — approval, rejection with reason, correction requests, settlement decisions and reallocation decisions. Each recipient's read/clear state is isolated. Viewers have no notification access. Notifications start from when the feature is deployed and existing history is not backfilled.
 - Audit trail for logins, uploads, changes, reviews, settlements, exports and config updates.
 - Password change and session revocation.
 
@@ -148,7 +149,7 @@ src/
 │   │   ├── events/             # list, create, overview, budget, contributions, expenses, team, edit
 │   │   ├── expenses/           # list, submit, detail, edit
 │   │   ├── review/             # admin integrity queue
-│   │   ├── intelligence/       # budget forecast (admin + organizer)
+│   │   ├── intelligence/       # budget forecast (admin only)
 │   │   ├── ledger/
 │   │   ├── settlements/
 │   │   ├── reports/
@@ -156,6 +157,8 @@ src/
 │   │   ├── audit/              # admin
 │   │   └── settings/           # profile, security, verification rules
 │   ├── api/
+│   │   ├── notifications/      # shared recipient-aware notification API
+│   │   ├── admin/notifications/ # admin-only notification API
 │   │   ├── receipts/upload/
 │   │   ├── receipts/[id]/
 │   │   └── export/[type]/
@@ -389,14 +392,15 @@ The seed generates receipt images, verified and pending claims, flagged/duplicat
 | Request reallocation | ✅ | ✅ | — |
 | Record contributions | ✅ | ✅ | — |
 | Submit expenses and receipts | ✅ | ✅ | — |
-| See pending and flagged claims | ✅ | ✅ | — |
-| Run integrity checks | ✅ | Own submissions | — |
+| See pending and flagged claims | All | Own only | — |
+| Run integrity checks | ✅ | — | — |
 | Approve/reject claims | ✅ | — | — |
 | Approve/pay settlements | ✅ | — | — |
-| View settlement records | All | Own only | Aggregate only |
-| View forecast page | ✅ | ✅ | — |
+| View settlement records | All | Own only | — |
+| View forecast / budget intelligence | ✅ | — | — |
+| Notification bell | Review feed (all activity) | Own claim & settlement outcomes | — |
 | Manage users, rules and audit | ✅ | — | — |
-| Export expenses | All | All event claims | Verified only |
+| Export expenses | All claims | Own claims | Verified only |
 | Export settlements | All | Own only | — |
 
 Authorization is enforced server-side via database-backed sessions and event-membership checks. Middleware only redirects requests without a session cookie; it is not the authorization boundary.
@@ -439,12 +443,18 @@ All export endpoints require an authenticated session and event access.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/export/expenses?eventId=...` | Expense register; viewers receive verified claims only |
+| `GET /api/export/expenses?eventId=...` | Expense register; admins see all claims, organizers their own, viewers verified claims only |
 | `GET /api/export/contributions?eventId=...` | Contribution register |
 | `GET /api/export/ledger?eventId=...` | Ledger register; settlement rows are admin-only |
 | `GET /api/export/settlements?eventId=...` | Settlement register; admins see all, organizers see their own, viewers receive `403` |
 | `POST /api/receipts/upload` | Upload a receipt and run OCR |
 | `GET /api/receipts/[id]` | Stream a stored receipt after an access check |
+| `GET /api/notifications` | List the signed-in recipient's notifications and unread count (admin or organizer) |
+| `PATCH /api/notifications` | Mark the recipient's notifications as read (admin or organizer) |
+| `DELETE /api/notifications` | Clear the recipient's notifications (admin or organizer) |
+| `GET /api/admin/notifications` | Admin-only variant of the notification API |
+| `PATCH /api/admin/notifications` | Admin-only variant of the mark-read endpoint |
+| `DELETE /api/admin/notifications` | Admin-only variant of the clear endpoint |
 
 CSV files are UTF-8 with BOM and use plain decimal rupee amounts.
 
@@ -582,6 +592,8 @@ git push -u origin main
 - Uploads validate file signatures rather than trusting MIME headers.
 - Receipt keys are path-checked on read to prevent traversal.
 - Viewers cannot retrieve pending/flagged receipts by guessing an ID.
+- Role isolation is enforced in services, queries, receipts, exports and pages: viewers only ever see verified income and verified expenditure with no pending, flagged, review, settlement or forecast metadata; organizers see their own claims and reimbursements plus event-level verified/approved operational data, never the admin review queue, integrity signals, duplicate matches, risk scores or forecasts; administrators see the full dataset.
+- Notification reads, mark-read and clear operations are scoped to the signed-in recipient, so one user cannot read or clear another user's alerts.
 - Settlement records and informational ledger payout rows are restricted to admins and the organizer concerned.
 - CSV exports apply the same role scoping as the UI.
 - Ledger immutability is enforced in application code and by PostgreSQL triggers.

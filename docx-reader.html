@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DOCX reader</title>
+<style>
+  body { font-family: Consolas, monospace; font-size: 13px; margin: 16px; white-space: pre-wrap; }
+  #status { color: #555; margin-bottom: 12px; }
+  h2 { font-size: 14px; }
+  input[type=file] { margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div id="status">Waiting for file…</div>
+<input type="file" id="fileInput">
+<pre id="out"></pre>
+<h2>Archive entries</h2>
+<pre id="entries"></pre>
+<script>
+(function () {
+  const status = document.getElementById("status");
+  const outPre = document.getElementById("out");
+  const entriesPre = document.getElementById("entries");
+  const input = document.getElementById("fileInput");
+
+  function findEOCD(u8) {
+    for (let i = u8.length - 22; i >= Math.max(0, u8.length - 65557); i--) {
+      if (u8[i] === 0x50 && u8[i + 1] === 0x4b && u8[i + 2] === 0x05 && u8[i + 3] === 0x06) return i;
+    }
+    return -1;
+  }
+
+  async function inflateRaw(bytes) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  async function readZip(u8) {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const decoder = new TextDecoder("utf-8");
+    const eocd = findEOCD(u8);
+    if (eocd < 0) throw new Error("EOCD not found");
+    const count = dv.getUint16(eocd + 10, true);
+    const cdOffset = dv.getUint32(eocd + 16, true);
+    const entries = {};
+    let p = cdOffset;
+    for (let i = 0; i < count; i++) {
+      if (dv.getUint32(p, true) !== 0x02014b50) throw new Error("Bad central dir signature at " + p);
+      const method = dv.getUint16(p + 10, true);
+      const compSize = dv.getUint32(p + 20, true);
+      const nameLen = dv.getUint16(p + 28, true);
+      const extraLen = dv.getUint16(p + 30, true);
+      const commentLen = dv.getUint16(p + 32, true);
+      const localOffset = dv.getUint32(p + 42, true);
+      const name = decoder.decode(u8.slice(p + 46, p + 46 + nameLen));
+      entries[name] = { method, compSize, localOffset };
+      p += 46 + nameLen + extraLen + commentLen;
+    }
+    async function extract(name) {
+      const e = entries[name];
+      if (!e) return null;
+      const local = e.localOffset;
+      const nameLen = dv.getUint16(local + 26, true);
+      const extraLen = dv.getUint16(local + 28, true);
+      const dataStart = local + 30 + nameLen + extraLen;
+      const comp = u8.slice(dataStart, dataStart + e.compSize);
+      const raw = e.method === 8 ? await inflateRaw(comp) : comp;
+      return new TextDecoder("utf-8").decode(raw);
+    }
+    return { names: Object.keys(entries), extract };
+  }
+
+  function paragraphText(el) {
+    const parts = [];
+    const ts = el.getElementsByTagName("w:t");
+    for (const t of ts) parts.push(t.textContent);
+    return parts.join("");
+  }
+
+  function parseDocXml(xmlText) {
+    const xml = new DOMParser().parseFromString(xmlText, "text/xml");
+    const body = xml.getElementsByTagName("w:body")[0];
+    const lines = [];
+    for (const node of Array.from(body.childNodes)) {
+      if (node.nodeType !== 1) continue;
+      const ln = node.localName;
+      if (ln === "p") {
+        const text = paragraphText(node);
+        const styleEl = node.getElementsByTagName("w:pStyle")[0];
+        const style = styleEl ? styleEl.getAttribute("w:val") : "";
+        const num = node.getElementsByTagName("w:numPr").length > 0 ? "[list]" : "";
+        const drawing = node.getElementsByTagName("w:drawing").length > 0 ? "[drawing]" : "";
+        const brks = node.getElementsByTagName("w:br");
+        const brk = brks.length > 0 && Array.from(brks).some(b => b.getAttribute("w:type") === "page") ? "[page-break]" : "";
+        const tags = [style, num, drawing, brk].filter(Boolean);
+        if (text.trim() || drawing || brk) {
+          lines.push((tags.length ? "{" + tags.join(" ") + "} " : "") + text);
+        }
+      } else if (ln === "tbl") {
+        lines.push("[[TABLE START]]");
+        for (const row of Array.from(node.children).filter(c => c.localName === "tr")) {
+          const cells = Array.from(row.children).filter(c => c.localName === "tc").map(tc =>
+            Array.from(tc.children).filter(c => c.localName === "p").map(paragraphText).join(" ").replace(/\s+/g, " ").trim()
+          );
+          lines.push("  | " + cells.join(" | ") + " |");
+        }
+        lines.push("[[TABLE END]]");
+      } else {
+        lines.push("[[" + ln + "]]");
+      }
+    }
+    return lines;
+  }
+
+  input.addEventListener("change", async () => {
+    try {
+      const file = input.files && input.files[0];
+      if (!file) { status.textContent = "No file selected"; return; }
+      status.textContent = "Reading " + file.name + " (" + file.size + " bytes)…";
+      const u8 = new Uint8Array(await file.arrayBuffer());
+      const zip = await readZip(u8);
+      entriesPre.textContent = zip.names.join("\n");
+      const docXml = await zip.extract("word/document.xml");
+      const lines = docXml ? parseDocXml(docXml) : ["(no word/document.xml)"];
+      outPre.textContent = lines.join("\n");
+      window.__docLines = lines;
+      window.__docNames = zip.names;
+      status.textContent = "OK — " + lines.length + " paragraphs";
+    } catch (err) {
+      status.textContent = "ERROR: " + (err && err.stack ? err.stack : String(err));
+    }
+  });
+})();
+</script>
+</body>
+</html>

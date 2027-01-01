@@ -31,9 +31,9 @@ export default async function IntelligencePage({
   searchParams: Promise<{ eventId?: string }>;
 }) {
   const principal = await requireUser();
-  // Forecasts incorporate pending and flagged commitments, which viewer
-  // accounts are not permitted to see. Verified-only reporting remains available.
-  if (principal.role === "VIEWER") redirect("/reports?denied=intelligence");
+  // Forecasts incorporate event-wide pending and flagged claims, which are
+  // administrator-only review data. Organizers and viewers use reports instead.
+  if (principal.role !== "ADMIN") redirect("/reports?denied=intelligence");
   const { eventId } = await searchParams;
   const events = await getAccessibleEvents(principal);
 

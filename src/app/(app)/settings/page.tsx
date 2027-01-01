@@ -134,7 +134,7 @@ export default async function SettingsPage() {
 
       {principal.role === "VIEWER" ? (
         <Alert variant="info" title="Viewer access">
-          Your account can read verified income and expenditure, budget intelligence and reports. Pending or flagged claims and
+          Your account can read verified income, verified expenditure and reports. Pending or flagged claims, forecasts and
           individual reimbursement records are hidden. Ask an administrator for event access if a dashboard is empty.
         </Alert>
       ) : null}

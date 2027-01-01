@@ -20,7 +20,7 @@ import { requireEventAccess } from "@/lib/auth/access";
 import { decideReallocationAction, requestReallocationAction, saveBudgetAction } from "@/lib/actions/events";
 import { formatDate } from "@/lib/dates";
 import { db } from "@/lib/db";
-import { loadEventFinancials } from "@/lib/finance/snapshot";
+import { loadEventFinancialsFor } from "@/lib/finance/snapshot";
 import { formatCompactINR, formatINR } from "@/lib/money";
 
 export const metadata: Metadata = { title: "Budget allocation" };
@@ -35,22 +35,27 @@ export default async function EventBudgetPage({
   const { id } = await params;
   const { created } = await searchParams;
   const access = await requireEventAccess(id);
-  const financial = await loadEventFinancials(id);
+  const principal = access.principal;
+  const isAdmin = principal.role === "ADMIN";
+  const isOrganizer = principal.role === "ORGANIZER";
+  const financial = await loadEventFinancialsFor(principal, id);
   if (!financial) notFound();
   const { event, snapshot } = financial;
 
   const [allocations, requests] = await Promise.all([
     db.budgetAllocation.findMany({ where: { eventId: id }, orderBy: { name: "asc" } }),
-    db.reallocationRequest.findMany({
-      where: { eventId: id },
-      include: {
-        fromCategory: { select: { name: true } },
-        toCategory: { select: { name: true } },
-        requestedBy: { select: { name: true } },
-        decidedBy: { select: { name: true } },
-      },
-      orderBy: [{ status: "asc" }, { createdAt: "desc" }],
-    }),
+    isAdmin || isOrganizer
+      ? db.reallocationRequest.findMany({
+          where: { eventId: id, ...(isOrganizer ? { requestedById: principal.id } : {}) },
+          include: {
+            fromCategory: { select: { name: true } },
+            toCategory: { select: { name: true } },
+            requestedBy: { select: { name: true } },
+            decidedBy: { select: { name: true } },
+          },
+          orderBy: [{ status: "asc" }, { createdAt: "desc" }],
+        })
+      : Promise.resolve([]),
   ]);
 
   const notesById = new Map(allocations.map((allocation) => [allocation.id, allocation.notes]));
@@ -72,11 +77,13 @@ export default async function EventBudgetPage({
         backHref={`/events/${id}`}
         actions={
           <>
-            <Button asChild variant="outline" size="sm">
-              <Link href={`/intelligence?eventId=${id}`}>
-                Forecast <ArrowRight className="h-3.5 w-3.5" />
-              </Link>
-            </Button>
+            {access.canReview ? (
+              <Button asChild variant="outline" size="sm">
+                <Link href={`/intelligence?eventId=${id}`}>
+                  Forecast <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+              </Button>
+            ) : null}
             <Button asChild size="sm">
               <Link href={`/events/${id}`}>Event overview</Link>
             </Button>
